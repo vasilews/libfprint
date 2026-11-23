@@ -8,6 +8,7 @@
 #include "fpi-custom-match.h"
 
 #include <opencv2/core.hpp>
+#include <opencv2/calib3d.hpp>
 #include <opencv2/features2d.hpp>
 #include <opencv2/imgproc.hpp>
 #include <vector>
@@ -16,9 +17,10 @@
 #include <cstring>
 
 /* Matching parameters */
-static constexpr double DISTANCE_RATIO   = 0.75;
-static constexpr double LENGTH_THRESHOLD = 0.95;
-static constexpr double ANGLE_THRESHOLD  = 0.05;
+static constexpr double DISTANCE_RATIO     = 0.75;
+static constexpr double RANSAC_THRESHOLD   = 3.0;
+static constexpr int    RANSAC_MAX_ITERS   = 2000;
+static constexpr double RANSAC_CONFIDENCE  = 0.99;
 
 struct _FpiCustomFeatures
 {
@@ -107,110 +109,78 @@ fpi_custom_match(const FpiCustomFeatures *features1,
         
         /* Apply Lowe's ratio test */
         std::vector<std::pair<cv::Point2f, cv::Point2f>> good_matches;
+        std::vector<std::pair<int, int>> used_indices;
         good_matches.reserve(knn_matches.size());
-        
+        used_indices.reserve(knn_matches.size());
+
         for (const auto &match : knn_matches)
         {
             if (match.size() < 2)
                 continue;
-                
+
             if (match[0].distance < DISTANCE_RATIO * match[1].distance)
             {
                 auto pt1 = features1->keypoints[match[0].queryIdx].pt;
                 auto pt2 = features2->keypoints[match[0].trainIdx].pt;
-                
-                /* Check for duplicates */
+
                 bool is_duplicate = false;
-                for (const auto &existing : good_matches)
+                for (const auto &existing : used_indices)
                 {
-                    if (std::abs(existing.first.x - pt1.x) < 1e-3 &&
-                        std::abs(existing.first.y - pt1.y) < 1e-3 &&
-                        std::abs(existing.second.x - pt2.x) < 1e-3 &&
-                        std::abs(existing.second.y - pt2.y) < 1e-3)
+                    if (existing.first == match[0].queryIdx ||
+                        existing.second == match[0].trainIdx)
                     {
                         is_duplicate = true;
                         break;
                     }
                 }
-                
-                if (!is_duplicate)
-                    good_matches.emplace_back(pt1, pt2);
-            }
-        }
-        
-        if (good_matches.size() < FPI_CUSTOM_MIN_FEATURES)
-            return static_cast<gint>(good_matches.size());
-        
-        /* Geometric verification */
-        int max_consistent = 0;
-        
-        for (size_t i = 0; i < good_matches.size(); i++)
-        {
-            const auto &match1 = good_matches[i];
-            std::vector<double> angles;
-            angles.reserve(good_matches.size());
-            
-            for (size_t j = 0; j < good_matches.size(); j++)
-            {
-                if (i == j)
-                    continue;
-                
-                const auto &match2 = good_matches[j];
-                
-                /* Vectors between matched points */
-                double vec1_x = match1.first.x - match2.first.x;
-                double vec1_y = match1.first.y - match2.first.y;
-                double vec2_x = match1.second.x - match2.second.x;
-                double vec2_y = match1.second.y - match2.second.y;
-                
-                double len1 = std::sqrt(vec1_x * vec1_x + vec1_y * vec1_y);
-                double len2 = std::sqrt(vec2_x * vec2_x + vec2_y * vec2_y);
-                
-                /* Skip if vectors too short */
-                if (len1 < 1e-6 || len2 < 1e-6)
-                    continue;
-                
-                /* Check length ratio */
-                double min_len = std::min(len1, len2);
-                double max_len = std::max(len1, len2);
-                
-                if (min_len < LENGTH_THRESHOLD * max_len)
-                    continue;
-                
-                /* Calculate angle between vectors */
-                double cross = vec1_x * vec2_y - vec1_y * vec2_x;
-                double dot = vec1_x * vec2_x + vec1_y * vec2_y;
-                double angle = std::atan2(cross, dot);
-                
-                angles.push_back(angle);
-            }
-            
-            /* Count consistent angles */
-            for (size_t a = 0; a < angles.size(); a++)
-            {
-                int count = 1;
-                double angle1 = angles[a];
-                
-                for (size_t b = 0; b < angles.size(); b++)
+                for (const auto &existing : good_matches)
                 {
-                    if (a == b)
-                        continue;
-                    
-                    double diff = std::abs(angle1 - angles[b]);
-                    
-                    /* Handle angle wrap-around */
-                    if (diff < ANGLE_THRESHOLD || 
-                        (2.0 * M_PI - diff) < ANGLE_THRESHOLD)
+                    if (cv::norm(existing.first - pt1) < 1.5f ||
+                        cv::norm(existing.second - pt2) < 1.5f)
                     {
-                        count++;
+                        is_duplicate = true;
+                        break;
                     }
                 }
-                
-                max_consistent = std::max(max_consistent, count);
+
+                if (!is_duplicate)
+                {
+                    good_matches.emplace_back(pt1, pt2);
+                    used_indices.emplace_back(match[0].queryIdx, match[0].trainIdx);
+                }
             }
         }
         
-        return max_consistent;
+        if (good_matches.size() < 3)
+            return 0;
+
+        std::vector<cv::Point2f> points1;
+        std::vector<cv::Point2f> points2;
+        points1.reserve(good_matches.size());
+        points2.reserve(good_matches.size());
+
+        for (const auto &match : good_matches)
+        {
+            points1.push_back(match.first);
+            points2.push_back(match.second);
+        }
+
+        cv::Mat inliers;
+        cv::Mat transform = cv::estimateAffinePartial2D(
+            points1, points2, inliers, cv::RANSAC,
+            RANSAC_THRESHOLD, RANSAC_MAX_ITERS, RANSAC_CONFIDENCE
+        );
+
+        if (transform.empty() || inliers.empty())
+            return 0;
+
+        double a = transform.at<double>(0, 0);
+        double b = transform.at<double>(1, 0);
+        double scale = std::hypot(a, b);
+        if (!std::isfinite(scale) || scale < 0.88 || scale > 1.12)
+            return 0;
+
+        return cv::countNonZero(inliers);
     }
     catch (const std::exception& e)
     {
@@ -358,8 +328,26 @@ fpi_custom_features_deserialize(GBytes *data)
             return nullptr;
         }
         
+        if (num_kp > 5000)
+        {
+            g_warning("Too many keypoints: %u", num_kp);
+            return nullptr;
+        }
+        if (num_kp > 0 &&
+            (desc_rows != num_kp || desc_cols != 128 ||
+             desc_type != static_cast<guint32>(CV_32F)))
+        {
+            g_warning("Corrupted feature descriptor dimensions");
+            return nullptr;
+        }
+        if (num_kp == 0 && (desc_rows != 0 || desc_cols != 0))
+        {
+            g_warning("Corrupted feature descriptor dimensions");
+            return nullptr;
+        }
+
         /* Validate sizes */
-        gsize kp_size = num_kp * sizeof(float) * 7;
+        gsize kp_size = static_cast<gsize>(num_kp) * sizeof(float) * 7;
         if (size < header_size + kp_size)
         {
             g_warning("Buffer too small for keypoints");

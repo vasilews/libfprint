@@ -1,8 +1,7 @@
-/* fpc_a921.c - Драйвер сканера отпечатков пальцев FPC для libfprint
+/* fpc_a921.c - Драйвер сканера отпечатков пальцев FPC1260 (10a5:a921) для libfprint
  *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
-
 #define FP_COMPONENT "fpc_a921"
 
 #include "fpi-log.h"
@@ -16,200 +15,192 @@
 #include <openssl/err.h>
 #include <openssl/rand.h>
 #include <openssl/bio.h>
-
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <openssl/crypto.h>
 #include <string.h>
 
 /* ============== Константы ============== */
-
 #define FPC_VID 0x10A5
 #define FPC_PID 0xA921
-
 #define SENSOR_DPI 508.0
 
-/* --- Типы событий (Events) --- */
-#define EVT_HELLO 0x01 /* Приветствие при подключении */
-#define EVT_INIT_RESULT 0x02 /* Результат инициализации */
-#define EVT_ARM_RESULT 0x03 /* Результат команды ARM (подготовка к скану) */
+/* --- Типы событий (Bulk Events: 12-байтный заголовок <III) --- */
+#define EVT_HELLO             0x01 /* Приветствие при подключении */
+#define EVT_INIT_RESULT       0x02 /* Результат инициализации (38 байт) */
+#define EVT_ARM_RESULT        0x03 /* Результат команды ARM */
 #define EVT_DEAD_PIXEL_REPORT 0x04 /* Отчет о битых пикселях */
-#define EVT_TLS 0x05 /* Данные TLS handshake */
-#define EVT_FINGER_DWN 0x06 /* Палец обнаружен на сенсоре */
-#define EVT_FINGER_UP 0x07 /* Палец убран с сенсора */
-#define EVT_IMG 0x08 /* Изображение готово (часто внутри TLS пакета) */
-#define EVT_USB_LOGS 0x09 /* Отладочные логи */
-#define EVT_TLS_KEY 0x0A /* Ключ TLS */
-#define EVT_REFRESH_SENSOR 0x20 /* Состояние сенсора обновлено */
+#define EVT_TLS               0x05 /* Запись TLS (Handshake / Keepalive / AppData) */
+#define EVT_FINGER_DWN        0x06 /* Палец обнаружен на сенсоре */
+#define EVT_FINGER_UP         0x07 /* Палец убран с сенсора */
+#define EVT_IMG               0x08 /* Изображение готово (внутри TLS-туннеля) */
+#define EVT_USB_LOGS          0x09 /* Отладочные логи */
+#define EVT_TLS_KEY           0x0A /* Ключ TLS */
+#define EVT_REFRESH_SENSOR    0x20 /* Состояние сенсора обновлено */
 
-/* --- Команды управления (Commands) --- */
-#define CMD_INIT 0x01 /* Инициализация сенсора */
-#define CMD_ARM 0x02 /* Подготовка к захвату (войти в режим ожидания пальца) */
-#define CMD_ABORT 0x03 /* Прерывание текущей операции */
-#define CMD_BOOT0_REQ 0x04 /* Запрос загрузчика (Bootloader) */
-#define CMD_TLS_INIT 0x05 /* Запуск инициализации TLS */
-#define CMD_TLS_DATA 0x06 /* Передача данных TLS handshake */
-#define CMD_INDICATE_S_STATE 0x08 /* Индикация состояния сна/энергосбережения */
-#define CMD_GET_IMG 0x09 /* Запрос получения изображения */
-#define CMD_GET_DEAD_PIXELS 0x0A /* Запрос карты битых пикселей */
-#define CMD_GET_TLS_KEY 0x0B /* Запрос TLS ключа */
-#define CMD_GET_KPI 0x0C /* Получение метрик качества (?) */
-#define CMD_SET_TLS_KEY 0x0D /* Установка TLS ключа */
-#define CMD_FUSE_DEVICE 0x10 /* Прожиг OTP fuses (одноразовое действие) */
-#define CMD_CLR_IMG 0x11 /* Очистка буфера изображения */
-#define CMD_REFRESH_SENSOR 0x20 /* Обновить состояние сенсора */
-#define CMD_GET_FW_VERSION 0x30 /* Получение версии прошивки */
-#define CMD_GET_HW_UNIQUE_ID 0x31 /* Получение уникального ID железа */
-#define CMD_FLUSH_KEYS 0x32 /* Сброс всех ключей */
-#define CMD_PASSTHRU_INT_CONTROL 0x40 /* Прямой доступ к SPI: управление прерыванием */
-#define CMD_PASSTHRU_CS_CONTROL 0x41 /* Прямой доступ к SPI: Chip Select */
-#define CMD_PASSTHRU_INT_VALUE_OUT 0x42 /* Прямой доступ к SPI: значение прерывания (out) */
-#define CMD_PASSTHRU_TO_SPI 0x43 /* Прямой доступ к SPI: отправка данных */
-#define CMD_PASSTHRU_FROM_SPI 0x44 /* Прямой доступ к SPI: чтение данных */
-#define CMD_PASSTHRU_INT_VALUE_IN 0x45 /* Прямой доступ к SPI: значение прерывания (in) */
-#define CMD_GET_STATE 0x50 /* Получение текущего состояния устройства */
-#define CMD_GET_MSOS 0xAA /* Получение MS OS дескриптора */
-#define CMD_EC_STATE 0xF1 /* Состояние Embedded Controller */
+/* --- Команды управления (Vendor Control OUT) --- */
+#define CMD_INIT              0x01 /* v=0x01, payload=session_id (4 байта) */
+#define CMD_ARM               0x02 /* v=0x01, payload=session_id (4 байта) */
+#define CMD_ABORT             0x03 /* v=0x01, прерывание текущей операции */
+#define CMD_BOOT0_REQ         0x04 /* Запрос загрузчика (Bootloader) */
+#define CMD_TLS_INIT          0x05 /* v=0x01, запуск TLS на устройстве */
+#define CMD_TLS_DATA          0x06 /* v=0x01, передача данных TLS (<= 56 байт) */
+#define CMD_INDICATE_S_STATE  0x08 /* v=0x10 (S0 wake) или v=0x11 (SX sleep) */
+#define CMD_GET_IMG           0x09 /* v=0x00, запрос получения изображения */
+#define CMD_GET_DEAD_PIXELS   0x0A /* Запрос карты битых пикселей */
+#define CMD_GET_TLS_KEY       0x0B /* Запрос TLS ключа */
+#define CMD_GET_KPI           0x0C /* Получение метрик качества */
+#define CMD_SET_TLS_KEY       0x0D /* v=0x00, установка 119-байтного запечатанного ключа */
+#define CMD_FUSE_DEVICE       0x10 /* Прожиг OTP fuses */
+#define CMD_CLR_IMG           0x11 /* v=0x00, очистка буфера изображения */
+#define CMD_REFRESH_SENSOR    0x20 /* Обновить состояние сенсора */
+#define CMD_GET_FW_VERSION    0x30 /* Получение версии прошивки */
+#define CMD_GET_HW_UNIQUE_ID  0x31 /* Получение уникального ID железа */
+#define CMD_FLUSH_KEYS        0x32 /* Сброс всех ключей */
+#define CMD_GET_STATE         0x50 /* Получение текущего состояния устройства */
+
+/* --- Состояния питания (для CMD_INDICATE_S_STATE) --- */
+#define S_STATE_S0_WAKE       0x0010
+#define S_STATE_SX_SLEEP      0x0011
 
 /* --- Тайм-ауты (мс) --- */
-#define USB_TIMEOUT_MS 1000 /* Тайм-аут для стандартных USB команд */
-#define FINGER_TIMEOUT_MS 0 /* Время ожидания пальца */
-#define IMAGE_TIMEOUT_MS 2000 /* Тайм-аут получения пакета изображения */
-#define TLS_TIMEOUT_MS 2000 /* Тайм-аут обмена TLS данными */
+#define USB_TIMEOUT_MS        5000 /* Тайм-аут для Control команд */
+#define FINGER_TIMEOUT_MS     0    /* Время ожидания пальца (0 = без лимита) */
+#define IMAGE_TIMEOUT_MS      5000 /* Тайм-аут получения пакета изображения */
+#define TLS_TIMEOUT_MS        5000 /* Тайм-аут обмена TLS данными */
+#define TLS_KEY_SETTLE_MS     100  /* Время на распаковку ключа устройством */
 
-/* --- Размеры буферов --- */
-#define MAX_TLS_BUF 16384 /* Максимальный размер TLS буфера */
-#define USB_BULK_BUF_SIZE 4096 /* Размер пакета для Bulk чтения */
-#define TLS_CHUNK_SIZE 56 /* Размер чанка для отправки TLS данных (ограничение устройства) */
+/* --- Размеры буферов и заголовков --- */
+#define FPC_HEADER_SIZE       12   /* Заголовок события: event_id, total_len, status (<III) */
+#define IMAGE_HEADER_SIZE     24   /* 12 байт заголовок события + 12 байт метаданных */
+#define USB_BULK_BUF_SIZE     4096 /* Максимальный размер пакета для Bulk чтения */
+#define TLS_CHUNK_SIZE        56   /* Макс. размер чанка для CMD_TLS_DATA */
 
 /* --- Параметры изображения --- */
-#define IMAGE_HEADER_SIZE 24 /* Размер заголовка пакета изображения */
-#define IMAGE_RAW_WIDTH 64 /* Ширина "сырого" изображения (как приходит с сенсора) */
-#define IMAGE_RAW_HEIGHT 176 /* Высота "сырого" изображения */
-#define IMAGE_WIDTH 176 /* Ширина после поворота (нормализованная) */
-#define IMAGE_HEIGHT 64 /* Высота после поворота */
+#define IMAGE_RAW_WIDTH       64   /* Ширина "сырого" кадра с сенсора */
+#define IMAGE_RAW_HEIGHT      176  /* Высота "сырого" кадра */
+#define IMAGE_WIDTH           176  /* Ширина после поворота на 90° CCW */
+#define IMAGE_HEIGHT          64   /* Высота после поворота */
+#define EXPECTED_IMAGE_SIZE   (IMAGE_HEADER_SIZE + (IMAGE_RAW_WIDTH * IMAGE_RAW_HEIGHT))
+#define MAX_IMAGE_BUF_SIZE    (EXPECTED_IMAGE_SIZE + 4096)
 
 /* --- USB Endpoint --- */
-#define EP_IN 0x81 /* Адрес входной конечной точки для чтения данных */
+#define EP_IN                 0x81 /* Входная конечная точка Bulk IN */
 
-/* --- Лимиты --- */
-#define MAX_HANDSHAKE_ITERATIONS 12 /* Макс. кол-во итераций handshake перед тайм-аутом */
-#define MAX_IMAGE_PACKETS 100 /* Макс. кол-во пакетов на одно изображение */
+/* --- Лимиты и регистрация --- */
+#define MAX_HANDSHAKE_ITERATIONS 16
+#define MAX_IMAGE_PACKETS        100
+#define ENROLL_STAGES            10
 
-/* --- Регистрация --- */
-#define ENROLL_STAGES 8 /* Количество этапов для записи отпечатка */
+/* --- Контроль качества снимков при записи --- */
+#define FPC_MIN_IMAGE_VARIANCE   64.0  /* мин. дисперсия уровней серого (stddev >= 8) */
+#define FPC_MIN_IMAGE_RANGE      32    /* мин. размах яркости */
+#define FPC_MAX_SAMPLE_DIFF      12.0  /* макс. средняя разница с прошлым сэмплом */
+#define FPC_MAX_SAMPLE_MATCH_SCORE 30  /* макс. совпадение признаков с прошлым сэмплом */
 
-/* --- PSK данные (Предварительно общий ключ) --- */
-/* Ключ и идентификатор для TLS соединения */
-static const guint8 FPC_PSK[32] = {
-  0x9D, 0xB8, 0x3C, 0xC9, 0xFA, 0x51, 0xFE, 0xFE,
-  0x25, 0x29, 0x2D, 0x16, 0x82, 0x61, 0xEC, 0x17,
-  0x39, 0xB2, 0x92, 0x64, 0xFD, 0x3C, 0x6E, 0xE0,
-  0x74, 0xF5, 0x36, 0xBD, 0x1C, 0xC6, 0x18, 0x55
-};
+/* --- Пороги сравнения (аналог img_class->score_threshold из SIGFM) --- */
+#define FPC_MIN_KEYPOINTS         15   /* мин. число признаков в снимке */
+#define FPC_DEFAULT_MATCH_THRESHOLD FPI_CUSTOM_MATCH_THRESHOLD
 
+/* --- Параметры TLS PSK и запечатывания ключа (Key Sealing) --- */
+#define SEAL_MAGIC            0x0DEC0DEDU
+#define TLS_PSK_SIZE          32
+#define TLS_KEY_PAD_SIZE      16
+#define TLS_KEY_BLOB_SIZE     119
 static const gchar PSK_IDENTITY[] = "Disum PSK";
 
-/* Блоб данных для установки TLS ключа на устройстве */
-static const guint8 TLS_KEY_DATA[] = {
-  0xed, 0x0d, 0xec, 0x0d, 0x1c, 0x00, 0x00, 0x00,
-  0x20, 0x00, 0x00, 0x00, 0x4c, 0x00, 0x00, 0x00,
-  0x0b, 0x00, 0x00, 0x00, 0x57, 0x00, 0x00, 0x00,
-  0x20, 0x00, 0x00, 0x00,
-  0xf0, 0x7b, 0x7f, 0xe5, 0x2e, 0x29, 0xa1, 0x04,
-  0x98, 0x95, 0x97, 0x2b, 0x18, 0xcc, 0xba, 0xc2,
-  0x5b, 0x02, 0xd2, 0x98, 0xfd, 0x3f, 0xe5, 0x67,
-  0x2a, 0x26, 0x33, 0xe6, 0xae, 0xee, 0x4c, 0x21,
-  0x73, 0x00, 0x6f, 0x00, 0x6e, 0x00, 0x61, 0x00,
-  0x74, 0x00, 0x69, 0x00, 0x6f, 0x00, 0x6e, 0x00,
-  0x46, 0x50, 0x43, 0x5f, 0x4b, 0x45, 0x59, 0x5f,
-  0x41, 0x41, 0x44, 0x38, 0x35, 0x1c, 0x1c, 0xaf,
-  0xc5, 0x5a, 0xa5, 0xd0, 0x2f, 0x02, 0x5b, 0x3d,
-  0x2d, 0x13, 0xe7, 0x33, 0x72, 0x58, 0x1d, 0x44,
-  0x74, 0x0a, 0x54, 0x95, 0xc9, 0x8a, 0x30, 0xdf,
-  0x44, 0x6f, 0x0e
-};
+/* Набор шифров: @SECLEVEL=0 необходим в OpenSSL 3.x для разрешения plain PSK */
+#define TLS_CIPHER_LIST \
+  "PSK-AES128-GCM-SHA256:PSK-AES256-GCM-SHA384:PSK-AES128-CBC-SHA256:@SECLEVEL=0"
 
 /* ============== Машина состояний (State Machine) ============== */
-
 typedef enum {
-  FPC_STATE_NONE = 0, /* Состояние покоя */
+  FPC_STATE_NONE = 0,
 
   /* --- Инициализация устройства --- */
-  FPC_STATE_INIT_INDICATE, /* Отправка команды индикации состояния */
-  FPC_STATE_INIT_GET_STATE, /* Запрос текущего состояния устройства */
-  FPC_STATE_INIT_SEND_SESSION, /* Отправка ID сессии */
-  FPC_STATE_INIT_RECV_SESSION, /* Ожидание подтверждения сессии */
-  FPC_STATE_INIT_SET_TLS_KEY, /* Установка TLS ключа */
+  FPC_STATE_INIT_SEND_SESSION,  /* CMD_INIT: отправка 4-байтного ID сессии */
+  FPC_STATE_INIT_RECV_SESSION,  /* Чтение и проверка EVT_INIT_RESULT */
+  FPC_STATE_INIT_INDICATE_S0,   /* CMD_INDICATE_S_STATE (0x10 - S0 Wake) */
+  FPC_STATE_INIT_CLEAR_IMAGE,   /* CMD_CLR_IMG: сброс старого буфера */
+  FPC_STATE_INIT_SET_TLS_KEY,   /* Генерация PSK, запечатывание и CMD_SET_TLS_KEY */
 
-  /* --- TLS Рукопожатие (Handshake) - УПРОЩЕНО --- */
-  FPC_STATE_TLS_INIT_CMD, /* Запуск локальной структуры TLS */
-  FPC_STATE_TLS_DO_HANDSHAKE, /* Вызов SSL_do_handshake и определение действия */
-  FPC_STATE_TLS_SEND_CHUNKS, /* Отправка чанков (цикл в одном состоянии) */
-  FPC_STATE_TLS_RECV_DATA, /* Чтение ответа и возврат к handshake */
+  /* --- TLS Рукопожатие (Handshake) --- */
+  FPC_STATE_TLS_INIT_CMD,       /* Инициализация OpenSSL и отправка CMD_TLS_INIT */
+  FPC_STATE_TLS_DO_HANDSHAKE,   /* Шаг SSL_do_handshake */
+  FPC_STATE_TLS_SEND_CHUNKS,    /* Отправка исходящих записей из wbio по 56 байт */
+  FPC_STATE_TLS_RECV_DATA,      /* Чтение входящих записей EVT_TLS в rbio */
 
   /* --- Захват изображения --- */
-  FPC_STATE_CAPTURE_ARM, /* Команда ARM: перейти в режим ожидания пальца */
-  FPC_STATE_CAPTURE_WAIT_FINGER, /* Ожидание события нажатия */
-  FPC_STATE_CAPTURE_GET_IMAGE, /* Запрос передачи изображения */
-  FPC_STATE_CAPTURE_RECV_IMAGE, /* Прием пакетов изображения */
-  FPC_STATE_CAPTURE_CLEAR_IMAGE, /* Очистка буфера устройства */
-  FPC_STATE_CAPTURE_PROCESS, /* Обработка полученного изображения */
+  FPC_STATE_CAPTURE_ARM,        /* CMD_ARM: перевод сенсора в ожидание пальца */
+  FPC_STATE_CAPTURE_WAIT_FINGER,/* Ожидание EVT_FINGER_DWN (с обработкой TLS keepalive) */
+  FPC_STATE_CAPTURE_WAIT_FINGER_UP, /* Ожидание EVT_FINGER_UP перед следующим этапом записи */
+  FPC_STATE_CAPTURE_GET_IMAGE,  /* CMD_GET_IMG: запрос кадра */
+  FPC_STATE_CAPTURE_RECV_IMAGE, /* Прием и расшифровка EVT_IMG через TLS */
+  FPC_STATE_CAPTURE_CLEAR_IMAGE,/* CMD_CLR_IMG: очистка буфера сенсора */
+  FPC_STATE_CAPTURE_PROCESS,    /* Проверка заголовка, поворот и матчинг */
 
-  /* --- Прочее --- */
-  FPC_STATE_ABORTING, /* Процесс отмены операции */
+  /* --- Отмена операции --- */
+  FPC_STATE_ABORTING,           /* Отправка CMD_ABORT перед завершением отмены */
 } FpcState;
 
-/* --- Текущая операция --- */
+/* --- Текущая операция libfprint --- */
 typedef enum {
-  FPC_OP_NONE = 0, /* Нет операции */
-  FPC_OP_OPEN, /* Открытие устройства */
-  FPC_OP_ENROLL, /* Запись нового отпечатка */
-  FPC_OP_VERIFY, /* Сверка с сохраненным отпечатком */
-  FPC_OP_IDENTIFY, /* Поиск в базе отпечатков */
-  FPC_OP_CAPTURE, /* Простой захват изображения */
+  FPC_OP_NONE = 0,
+  FPC_OP_OPEN,
+  FPC_OP_ENROLL,
+  FPC_OP_VERIFY,
+  FPC_OP_IDENTIFY,
+  FPC_OP_CAPTURE,
 } FpcOperation;
 
-/* Преобразование состояния в строку для логов */
+/* Результат разбора входящего Bulk-пакета */
+typedef enum {
+  FPC_BULK_TLS_OK = 0,   /* Пакет EVT_TLS успешно записан в rbio */
+  FPC_BULK_SKIP_EVENT,   /* Не-TLS событие (например, FINGER_DWN/UP) — пропустить */
+  FPC_BULK_INVALID,      /* Поврежденный пакет */
+} FpcBulkResult;
+
 static const gchar *
 fpc_state_to_string(FpcState state)
 {
   switch (state) {
-    case FPC_STATE_NONE: return "NONE";
-    case FPC_STATE_INIT_INDICATE: return "INIT_INDICATE";
-    case FPC_STATE_INIT_GET_STATE: return "INIT_GET_STATE";
-    case FPC_STATE_INIT_SEND_SESSION: return "INIT_SEND_SESSION";
-    case FPC_STATE_INIT_RECV_SESSION: return "INIT_RECV_SESSION";
-    case FPC_STATE_INIT_SET_TLS_KEY: return "INIT_SET_TLS_KEY";
-    case FPC_STATE_TLS_INIT_CMD: return "TLS_INIT_CMD";
-    case FPC_STATE_TLS_DO_HANDSHAKE: return "TLS_DO_HANDSHAKE";
-    case FPC_STATE_TLS_SEND_CHUNKS: return "TLS_SEND_CHUNKS";
-    case FPC_STATE_TLS_RECV_DATA: return "TLS_RECV_DATA";
-    case FPC_STATE_CAPTURE_ARM: return "CAPTURE_ARM";
+    case FPC_STATE_NONE:                return "NONE";
+    case FPC_STATE_INIT_SEND_SESSION:   return "INIT_SEND_SESSION";
+    case FPC_STATE_INIT_RECV_SESSION:   return "INIT_RECV_SESSION";
+    case FPC_STATE_INIT_INDICATE_S0:    return "INIT_INDICATE_S0";
+    case FPC_STATE_INIT_CLEAR_IMAGE:    return "INIT_CLEAR_IMAGE";
+    case FPC_STATE_INIT_SET_TLS_KEY:    return "INIT_SET_TLS_KEY";
+    case FPC_STATE_TLS_INIT_CMD:        return "TLS_INIT_CMD";
+    case FPC_STATE_TLS_DO_HANDSHAKE:    return "TLS_DO_HANDSHAKE";
+    case FPC_STATE_TLS_SEND_CHUNKS:     return "TLS_SEND_CHUNKS";
+    case FPC_STATE_TLS_RECV_DATA:       return "TLS_RECV_DATA";
+    case FPC_STATE_CAPTURE_ARM:         return "CAPTURE_ARM";
     case FPC_STATE_CAPTURE_WAIT_FINGER: return "CAPTURE_WAIT_FINGER";
-    case FPC_STATE_CAPTURE_GET_IMAGE: return "CAPTURE_GET_IMAGE";
-    case FPC_STATE_CAPTURE_RECV_IMAGE: return "CAPTURE_RECV_IMAGE";
+    case FPC_STATE_CAPTURE_WAIT_FINGER_UP: return "CAPTURE_WAIT_FINGER_UP";
+    case FPC_STATE_CAPTURE_GET_IMAGE:   return "CAPTURE_GET_IMAGE";
+    case FPC_STATE_CAPTURE_RECV_IMAGE:  return "CAPTURE_RECV_IMAGE";
     case FPC_STATE_CAPTURE_CLEAR_IMAGE: return "CAPTURE_CLEAR_IMAGE";
-    case FPC_STATE_CAPTURE_PROCESS: return "CAPTURE_PROCESS";
-    case FPC_STATE_ABORTING: return "ABORTING";
-    default: return "UNKNOWN";
+    case FPC_STATE_CAPTURE_PROCESS:     return "CAPTURE_PROCESS";
+    case FPC_STATE_ABORTING:            return "ABORTING";
+    default:                            return "UNKNOWN";
   }
 }
 
-/* Преобразование операции в строку для логов */
 static const gchar *
 fpc_op_to_string(FpcOperation op)
 {
   switch (op) {
-    case FPC_OP_NONE: return "NONE";
-    case FPC_OP_OPEN: return "OPEN";
-    case FPC_OP_ENROLL: return "ENROLL";
-    case FPC_OP_VERIFY: return "VERIFY";
+    case FPC_OP_NONE:     return "NONE";
+    case FPC_OP_OPEN:     return "OPEN";
+    case FPC_OP_ENROLL:   return "ENROLL";
+    case FPC_OP_VERIFY:   return "VERIFY";
     case FPC_OP_IDENTIFY: return "IDENTIFY";
-    case FPC_OP_CAPTURE: return "CAPTURE";
-    default: return "UNKNOWN";
+    case FPC_OP_CAPTURE:  return "CAPTURE";
+    default:              return "UNKNOWN";
   }
 }
 
 /* ============== Структура устройства ============== */
-
 #define FPI_TYPE_DEVICE_FPC_A921 (fpi_device_fpc_a921_get_type())
 G_DECLARE_FINAL_TYPE(FpiDeviceFpcA921, fpi_device_fpc_a921, FPI,
                      DEVICE_FPC_A921, FpDevice)
@@ -219,88 +210,99 @@ struct _FpiDeviceFpcA921
   FpDevice parent;
 
   /* --- Машина состояний --- */
-  FpcState state; /* Текущее состояние */
-  FpcOperation current_op; /* Текущая высокоуровневая операция */
-  gboolean cancelling; /* Флаг запроса отмены */
+  FpcState     state;
+  FpcOperation current_op;
+  gboolean     cancelling;
+  gboolean     suspending;
+  gboolean     finger_on_sensor;
 
-  /* --- USB --- */
-  guint8 session_id[4]; /* Идентификатор текущей сессии */
+  /* --- Сессия и ключи --- */
+  guint8 session_id[4];
+  guint8 psk[TLS_PSK_SIZE];
+
+  /* --- Информация из EVT_INIT_RESULT --- */
+  guint16 sensor_type;
+  guint16 hw_id;
+  guint16 raw_width;
+  guint16 raw_height;
+  guint16 fw_caps;
+  gchar   firmware[17];
 
   /* --- OpenSSL TLS --- */
-  SSL_CTX *ssl_ctx; /* Контекст SSL */
-  SSL *ssl; /* Структура SSL соединения */
-  BIO *rbio; /* BIO для чтения (шифрованные данные от устройства) */
-  BIO *wbio; /* BIO для записи (шифрованные данные к устройству) */
-  gboolean tls_ready; /* Флаг готовности TLS туннеля */
-  gint handshake_iterations; /* Счетчик итераций handshake */
+  SSL_CTX *ssl_ctx;
+  SSL     *ssl;
+  BIO     *rbio;
+  BIO     *wbio;
+  gboolean tls_ready;
+  gint     handshake_iterations;
 
-  /* --- Буфер отправки TLS --- */
-  guint8 *tls_send_buf; /* Буфер данных для отправки */
-  gsize tls_send_len; /* Общая длина */
-  gsize tls_send_offset; /* Текущая позиция отправки */
+  /* --- Сборка фрагментированных Bulk-событий EVT_TLS --- */
+  guint32  tls_evt_remaining;
 
-  /* --- Буфер изображения --- */
-  guint8 *image_buffer; /* Буфер для сырых данных изображения */
-  gsize image_buffer_len; /* Текущая длина принятых данных */
-  gsize image_buffer_alloc; /* Выделенный размер буфера */
-  gint image_packet_count; /* Счетчик пакетов изображения */
+  /* --- Буфер отправки TLS (Host -> Device) --- */
+  guint8  *tls_send_buf;
+  gsize    tls_send_len;
+  gsize    tls_send_offset;
 
-  /* Временный буфер для чтения из TLS (избегаем аллокации на стеке) */
-  guint8 tls_read_buf[4096]; 
+  /* --- Буфер изображения (расшифрованный EVT_IMG) --- */
+  guint8   image_buffer[MAX_IMAGE_BUF_SIZE];
+  gsize    image_buffer_len;
+  gint     image_packet_count;
 
-  FpiUsbTransfer *active_transfer; /* Активный USB трансфер (для отслеживания) */
+  /* Временный буфер для вычитывания из SSL_read */
+  guint8   tls_read_buf[USB_BULK_BUF_SIZE];
 
-  /* --- Информация об устройстве --- */
-  guint8 version[4]; /* Версия прошивки */
-  gchar model[8]; /* Модель устройства */
+  /* --- Данные для многоэтапной записи (Enroll) --- */
+  GPtrArray *enroll_samples;
+  gint       enroll_stage;
+  guint8     last_sample[IMAGE_WIDTH * IMAGE_HEIGHT];
+  gboolean   has_last_sample;
 
-  /* --- Данные для записи (Enroll) --- */
-  GPtrArray *enroll_samples; /* Массив собранных отпечатков */
-  gint enroll_stage; /* Текущий этап записи */
+  /* --- Пороги сравнения --- */
+  gint       score_threshold;
 };
 
 G_DEFINE_TYPE(FpiDeviceFpcA921, fpi_device_fpc_a921, FP_TYPE_DEVICE)
 
 /* ============== Прототипы функций ============== */
-
 static void fpc_ssm_next_state(FpiDeviceFpcA921 *self);
 static void fpc_ssm_run_state(FpiDeviceFpcA921 *self);
 static void fpc_complete_with_error(FpiDeviceFpcA921 *self, GError *error);
+static void fpc_abort_and_cancel(FpiDeviceFpcA921 *self);
 static void fpc_tls_cleanup(FpiDeviceFpcA921 *self);
 static gboolean fpc_tls_init(FpiDeviceFpcA921 *self, GError **error);
 static void fpc_process_captured_image(FpiDeviceFpcA921 *self);
-static void fpc_dev_capture(FpDevice *device);
+static void fpc_suspend_sleep_cb(FpiUsbTransfer *transfer, FpDevice *device,
+                                 gpointer user_data, GError *error);
 static void fpc_dev_cancel(FpDevice *device);
 
 /* ============== Макросы логирования ============== */
-
 #define fpc_dbg(_self, fmt, ...) \
-fp_dbg("[%s:%s] " fmt, \
-       fpc_state_to_string((_self)->state), \
-       fpc_op_to_string((_self)->current_op), \
-       ##__VA_ARGS__)
+  fp_dbg("[%s:%s] " fmt, \
+         fpc_state_to_string((_self)->state), \
+         fpc_op_to_string((_self)->current_op), \
+         ##__VA_ARGS__)
 
 #define fpc_info(_self, fmt, ...) \
-fp_info("[%s:%s] " fmt, \
-        fpc_state_to_string((_self)->state), \
-        fpc_op_to_string((_self)->current_op), \
-        ##__VA_ARGS__)
+  fp_info("[%s:%s] " fmt, \
+          fpc_state_to_string((_self)->state), \
+          fpc_op_to_string((_self)->current_op), \
+          ##__VA_ARGS__)
 
 #define fpc_warn(_self, fmt, ...) \
-fp_warn("[%s:%s] " fmt, \
-        fpc_state_to_string((_self)->state), \
-        fpc_op_to_string((_self)->current_op), \
-        ##__VA_ARGS__)
+  fp_warn("[%s:%s] " fmt, \
+          fpc_state_to_string((_self)->state), \
+          fpc_op_to_string((_self)->current_op), \
+          ##__VA_ARGS__)
 
 #define fpc_err(_self, fmt, ...) \
-fp_err("[%s:%s] " fmt, \
-       fpc_state_to_string((_self)->state), \
-       fpc_op_to_string((_self)->current_op), \
-       ##__VA_ARGS__)
+  fp_err("[%s:%s] " fmt, \
+         fpc_state_to_string((_self)->state), \
+         fpc_op_to_string((_self)->current_op), \
+         ##__VA_ARGS__)
 
 /* ============== Вспомогательные функции ============== */
 
-/* Вывод дампа данных в hex-виде */
 static void
 fpc_log_hex(FpiDeviceFpcA921 *self, const gchar *prefix,
             const guint8 *data, gsize len)
@@ -310,14 +312,12 @@ fpc_log_hex(FpiDeviceFpcA921 *self, const gchar *prefix,
 
   for (gsize i = 0; i < max_len; i++)
     g_string_append_printf(hex, "%02X ", data[i]);
-
   if (len > max_len)
     g_string_append_printf(hex, "... (+%zu)", len - max_len);
 
   fpc_dbg(self, "%s[%zu]: %s", prefix, len, hex->str);
 }
 
-/* Установка нового состояния с логированием перехода */
 static void
 fpc_set_state(FpiDeviceFpcA921 *self, FpcState new_state)
 {
@@ -330,27 +330,195 @@ fpc_set_state(FpiDeviceFpcA921 *self, FpcState new_state)
   }
 }
 
-/* Поворот изображения на 90° против часовой стрелки: (64x176) -> (176x64)
- * Сырой датчик считывает строку вертикально, поэтому нужна трансформация.
- */
+static void
+fpc_handle_finger_event(FpiDeviceFpcA921 *self, guint32 event_id)
+{
+  gboolean report = self->current_op != FPC_OP_NONE &&
+                    self->current_op != FPC_OP_OPEN;
+
+  if (event_id == EVT_FINGER_DWN)
+  {
+    self->finger_on_sensor = TRUE;
+    if (report)
+      fpi_device_report_finger_status(FP_DEVICE(self), FP_FINGER_STATUS_PRESENT);
+  }
+  else if (event_id == EVT_FINGER_UP)
+  {
+    self->finger_on_sensor = FALSE;
+    if (report)
+      fpi_device_report_finger_status(FP_DEVICE(self), FP_FINGER_STATUS_NONE);
+  }
+}
+
+static gboolean
+fpc_is_cancelled_error(FpiDeviceFpcA921 *self, const GError *error)
+{
+  return self->cancelling ||
+         (error != NULL &&
+          g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED));
+}
+
+/* Поворот изображения на 90° против часовой стрелки: (64x176) -> (176x64) */
 static void
 fpc_rotate_90_ccw(const guint8 *src, guint8 *dst,
                   int raw_width, int raw_height)
 {
   for (int y = 0; y < raw_height; y++)
   {
+    int base = y * raw_width;
     for (int x = 0; x < raw_width; x++)
     {
-      int src_idx = y * raw_width + x;
-      int dst_idx = (raw_width - 1 - x) * raw_height + y;
-      dst[dst_idx] = src[src_idx];
+      dst[(raw_width - 1 - x) * raw_height + y] = src[base + x];
     }
   }
 }
 
-/* ============== Обработка ошибок ============== */
+static gboolean
+fpc_check_image_quality(const guint8 *data, gint width, gint height)
+{
+  gsize len;
+  guint8 min = 255, max = 0;
+  guint64 sum = 0, sum_sq = 0;
+  gdouble mean, variance;
 
-/* Завершение текущей операции с ошибкой */
+  if (!data || width <= 0 || height <= 0)
+    return FALSE;
+
+  len = (gsize)width * (gsize)height;
+  for (gsize i = 0; i < len; i++)
+  {
+    guint8 v = data[i];
+    min = MIN(min, v);
+    max = MAX(max, v);
+    sum += v;
+    sum_sq += (guint64)v * v;
+  }
+
+  mean = (gdouble)sum / (gdouble)len;
+  variance = (gdouble)sum_sq / (gdouble)len - mean * mean;
+
+  return variance >= FPC_MIN_IMAGE_VARIANCE &&
+         (gint)max - (gint)min >= FPC_MIN_IMAGE_RANGE;
+}
+
+static gdouble
+fpc_image_mean_diff(const guint8 *a, const guint8 *b, gsize len)
+{
+  guint64 diff = 0;
+
+  for (gsize i = 0; i < len; i++)
+    diff += a[i] > b[i] ? a[i] - b[i] : b[i] - a[i];
+
+  return (gdouble)diff / (gdouble)len;
+}
+
+static void
+fpc_enroll_retry(FpiDeviceFpcA921 *self, gint stage,
+                 FpDeviceRetry retry, const gchar *message)
+{
+  fpc_warn(self, "%s", message);
+  fpi_device_enroll_progress(FP_DEVICE(self), stage, NULL,
+                             fpi_device_retry_new_msg(retry, "%s", message));
+  fpi_device_report_finger_status(FP_DEVICE(self), FP_FINGER_STATUS_NONE);
+  fpc_set_state(self, FPC_STATE_CAPTURE_WAIT_FINGER_UP);
+  fpc_ssm_run_state(self);
+}
+
+/* ============== Генерация запечатанного ключа (make_tls_key_blob) ============== */
+static gboolean
+fpc_make_tls_key_blob(const guint8 psk[TLS_PSK_SIZE],
+                      guint8 out_blob[TLS_KEY_BLOB_SIZE])
+{
+  static const guint8 seal_seed[]   = "FPC_SEALING_KEY"; /* 16 байт с '\0' */
+  static const guint8 kdf_hmac[]    = "\x00\x00\x00\x01" "application keys\0" "\x00\x00\x02\x00";
+  static const guint8 kdf_crypt[]   = "\x00\x00\x00\x02" "application keys\0" "\x00\x00\x02\x00";
+  static const guint8 kdf_iv[]      = "iv\0\x20\x20\xf0\x0d";
+  static const guint8 hmac_prefix[] = "FPC_HMAC_KEY";    /* 13 байт с '\0' */
+  static const guint8 seal_aad[]    = "FPC_KEY_AAD";     /* 11 байт без '\0' */
+
+  guint8 seal_key[32];
+  guint8 hmac_key[32];
+  guint8 crypt_key[32];
+  guint8 iv_full[32];
+  guint8 encrypted_key[TLS_PSK_SIZE];
+  guint8 pad[TLS_KEY_PAD_SIZE];
+  guint8 tag[32];
+  guint8 hmac_input[sizeof(hmac_prefix) + TLS_PSK_SIZE + (sizeof(seal_aad) - 1)];
+  unsigned int md_len = 0;
+  int out_len = 0, final_len = 0;
+  gboolean ret = FALSE;
+
+  if (EVP_Digest(seal_seed, sizeof(seal_seed), seal_key, &md_len, EVP_sha256(), NULL) != 1)
+    goto out;
+
+  if (!HMAC(EVP_sha256(), seal_key, 32, kdf_hmac, sizeof(kdf_hmac) - 1, hmac_key, &md_len) ||
+      !HMAC(EVP_sha256(), seal_key, 32, kdf_crypt, sizeof(kdf_crypt) - 1, crypt_key, &md_len) ||
+      !HMAC(EVP_sha256(), hmac_key, 32, kdf_iv, sizeof(kdf_iv) - 1, iv_full, &md_len))
+    goto out;
+
+  EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+  if (!ctx)
+    goto out;
+
+  gboolean enc_ok =
+    (EVP_EncryptInit_ex(ctx, EVP_aes_256_cbc(), NULL, crypt_key, iv_full) == 1) &&
+    (EVP_CIPHER_CTX_set_padding(ctx, 0) == 1) &&
+    (EVP_EncryptUpdate(ctx, encrypted_key, &out_len, psk, TLS_PSK_SIZE) == 1) &&
+    (EVP_EncryptFinal_ex(ctx, encrypted_key + out_len, &final_len) == 1) &&
+    (out_len + final_len == TLS_PSK_SIZE);
+
+  EVP_CIPHER_CTX_free(ctx);
+  if (!enc_ok)
+    goto out;
+
+  if (RAND_bytes(pad, sizeof(pad)) != 1)
+    goto out;
+
+  memcpy(hmac_input, hmac_prefix, sizeof(hmac_prefix));
+  memcpy(hmac_input + sizeof(hmac_prefix), encrypted_key, TLS_PSK_SIZE);
+  memcpy(hmac_input + sizeof(hmac_prefix) + TLS_PSK_SIZE, seal_aad, sizeof(seal_aad) - 1);
+
+  if (!HMAC(EVP_sha256(), hmac_key, 32, hmac_input, sizeof(hmac_input), tag, &md_len))
+    goto out;
+
+  guint32 header[7] = {
+    GUINT32_TO_LE(SEAL_MAGIC),
+    GUINT32_TO_LE(28),
+    GUINT32_TO_LE(32),
+    GUINT32_TO_LE(76),
+    GUINT32_TO_LE(11),
+    GUINT32_TO_LE(87),
+    GUINT32_TO_LE(32)
+  };
+
+  memcpy(out_blob, header, 28);
+  memcpy(out_blob + 28, encrypted_key, 32);
+  memcpy(out_blob + 60, pad, 16);
+  memcpy(out_blob + 76, seal_aad, 11);
+  memcpy(out_blob + 87, tag, 32);
+
+  ret = TRUE;
+
+out:
+  OPENSSL_cleanse(seal_key, sizeof(seal_key));
+  OPENSSL_cleanse(hmac_key, sizeof(hmac_key));
+  OPENSSL_cleanse(crypt_key, sizeof(crypt_key));
+  OPENSSL_cleanse(iv_full, sizeof(iv_full));
+  OPENSSL_cleanse(hmac_input, sizeof(hmac_input));
+  return ret;
+}
+
+/* ============== Обработка ошибок и отмены ============== */
+
+static void
+fpc_operation_done(FpiDeviceFpcA921 *self)
+{
+  if (self->current_op != FPC_OP_NONE && self->current_op != FPC_OP_OPEN)
+    fpi_device_report_finger_status(FP_DEVICE(self), FP_FINGER_STATUS_NONE);
+  self->current_op = FPC_OP_NONE;
+  fpc_set_state(self, FPC_STATE_NONE);
+}
+
 static void
 fpc_complete_with_error(FpiDeviceFpcA921 *self, GError *error)
 {
@@ -364,19 +532,19 @@ fpc_complete_with_error(FpiDeviceFpcA921 *self, GError *error)
                         "Unknown error");
   }
 
-  fpc_err(self, "Error: %s", error->message);
+  if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    fpc_dbg(self, "Operation %s cancelled", fpc_op_to_string(op));
+  else
+    fpc_err(self, "Operation %s failed: %s", fpc_op_to_string(op), error->message);
 
-  /* Очищаем буферы при ошибке */
   g_clear_pointer(&self->tls_send_buf, g_free);
   self->tls_send_len = 0;
   self->tls_send_offset = 0;
+  self->tls_evt_remaining = 0;
 
-  /* Сбрасываем флаги состояния */
-  self->current_op = FPC_OP_NONE;
   self->cancelling = FALSE;
-  fpc_set_state(self, FPC_STATE_NONE);
+  fpc_operation_done(self);
 
-  /* Вызываем соответствующий callback завершения */
   switch (op)
   {
     case FPC_OP_OPEN:
@@ -400,60 +568,51 @@ fpc_complete_with_error(FpiDeviceFpcA921 *self, GError *error)
   }
 }
 
-/* ============== OpenSSL PSK Callback ============== */
+/* ============== OpenSSL PSK Callback & TLS ============== */
 
-/* Колбэк для получения PSK ключа при рукопожатии */
 static unsigned int
 psk_client_cb(SSL *ssl, const char *hint,
               char *identity, unsigned int max_identity_len,
               unsigned char *psk, unsigned int max_psk_len)
 {
-  (void)ssl;
+  FpiDeviceFpcA921 *self = SSL_get_app_data(ssl);
   (void)hint;
 
-  fp_dbg("PSK callback: hint='%s'", hint ? hint : "(null)");
-
-  if (max_identity_len < sizeof(PSK_IDENTITY) ||
-    max_psk_len < sizeof(FPC_PSK))
+  if (!self ||
+      max_identity_len < sizeof(PSK_IDENTITY) ||
+      max_psk_len < TLS_PSK_SIZE)
   {
-    fp_err("PSK buffer too small");
+    fp_err("PSK callback failed: invalid context or buffer too small");
     return 0;
   }
 
-  strncpy(identity, PSK_IDENTITY, max_identity_len);
-  memcpy(psk, FPC_PSK, sizeof(FPC_PSK));
-
-  return sizeof(FPC_PSK);
+  memcpy(identity, PSK_IDENTITY, sizeof(PSK_IDENTITY));
+  memcpy(psk, self->psk, TLS_PSK_SIZE);
+  return TLS_PSK_SIZE;
 }
 
-/* ============== TLS Функции ============== */
-
-/* Инициализация структуры OpenSSL для TLS соединения */
 static gboolean
 fpc_tls_init(FpiDeviceFpcA921 *self, GError **error)
 {
-  fpc_dbg(self, "Initializing OpenSSL TLS");
+  fpc_tls_cleanup(self);
+  fpc_dbg(self, "Initializing OpenSSL TLS 1.2 PSK client");
 
   self->ssl_ctx = SSL_CTX_new(TLS_client_method());
   if (self->ssl_ctx == NULL)
   {
-    g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                "SSL_CTX_new failed");
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "SSL_CTX_new failed");
     return FALSE;
   }
 
-  /* Фиксируем версию TLS 1.2 */
   SSL_CTX_set_min_proto_version(self->ssl_ctx, TLS1_2_VERSION);
   SSL_CTX_set_max_proto_version(self->ssl_ctx, TLS1_2_VERSION);
+  SSL_CTX_set_verify(self->ssl_ctx, SSL_VERIFY_NONE, NULL);
 
-  /* Устанавливаем допустимые шифры */
-  if (SSL_CTX_set_cipher_list(self->ssl_ctx,
-                              "PSK-AES128-GCM-SHA256:PSK-AES256-GCM-SHA384:PSK-AES128-CBC-SHA256") != 1)
+  if (SSL_CTX_set_cipher_list(self->ssl_ctx, TLS_CIPHER_LIST) != 1)
   {
     g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                "Failed to set cipher list");
-    SSL_CTX_free(self->ssl_ctx);
-    self->ssl_ctx = NULL;
+                "Failed to set TLS PSK cipher list");
+    fpc_tls_cleanup(self);
     return FALSE;
   }
 
@@ -463,15 +622,14 @@ fpc_tls_init(FpiDeviceFpcA921 *self, GError **error)
   if (self->ssl == NULL)
   {
     g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "SSL_new failed");
-    SSL_CTX_free(self->ssl_ctx);
-    self->ssl_ctx = NULL;
+    fpc_tls_cleanup(self);
     return FALSE;
   }
 
-  /* Создаем BIO буферы в памяти */
+  SSL_set_app_data(self->ssl, self);
+
   self->rbio = BIO_new(BIO_s_mem());
   self->wbio = BIO_new(BIO_s_mem());
-
   if (self->rbio == NULL || self->wbio == NULL)
   {
     g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "BIO_new failed");
@@ -479,43 +637,33 @@ fpc_tls_init(FpiDeviceFpcA921 *self, GError **error)
     if (self->wbio) BIO_free(self->wbio);
     self->rbio = NULL;
     self->wbio = NULL;
-    SSL_free(self->ssl);
-    self->ssl = NULL;
-    SSL_CTX_free(self->ssl_ctx);
-    self->ssl_ctx = NULL;
+    fpc_tls_cleanup(self);
     return FALSE;
   }
 
   SSL_set_bio(self->ssl, self->rbio, self->wbio);
-  SSL_set_connect_state(self->ssl); /* Режим клиента */
+  SSL_set_connect_state(self->ssl);
 
   self->tls_ready = FALSE;
   self->handshake_iterations = 0;
-
-  fpc_dbg(self, "TLS initialized (OpenSSL %s)",
-          OpenSSL_version(OPENSSL_VERSION));
+  self->tls_evt_remaining = 0;
 
   return TRUE;
 }
 
-/* Очистка ресурсов TLS */
 static void
 fpc_tls_cleanup(FpiDeviceFpcA921 *self)
 {
   if (!self)
     return;
 
-  fpc_dbg(self, "Cleaning up TLS");
-
   if (self->ssl != NULL)
   {
     SSL_free(self->ssl);
     self->ssl = NULL;
-    /* BIO освобождаются автоматически через SSL_free */
     self->rbio = NULL;
     self->wbio = NULL;
   }
-
   if (self->ssl_ctx != NULL)
   {
     SSL_CTX_free(self->ssl_ctx);
@@ -524,16 +672,96 @@ fpc_tls_cleanup(FpiDeviceFpcA921 *self)
 
   self->tls_ready = FALSE;
   self->handshake_iterations = 0;
+  self->tls_evt_remaining = 0;
 
-  /* Очищаем буферы отправки */
   g_clear_pointer(&self->tls_send_buf, g_free);
   self->tls_send_len = 0;
   self->tls_send_offset = 0;
 }
 
+/*
+ * Разбирает 12-байтный заголовок Bulk-события (<III: event_id, total_len, status).
+ * Если пришло не-TLS событие (например, запоздалый EVT_FINGER_DWN/UP),
+ * возвращает FPC_BULK_SKIP_EVENT, чтобы вызывающий код просто прочитал следующий пакет.
+ */
+static FpcBulkResult
+fpc_feed_tls_bulk_packet(FpiDeviceFpcA921 *self, const guint8 *data, gsize len)
+{
+  if (self->tls_evt_remaining > 0)
+  {
+    gsize chunk = MIN(len, (gsize)self->tls_evt_remaining);
+    BIO_write(self->rbio, data, (int)chunk);
+    self->tls_evt_remaining -= (guint32)chunk;
+    return FPC_BULK_TLS_OK;
+  }
+
+  if (len < FPC_HEADER_SIZE)
+  {
+    fpc_warn(self, "Short bulk packet: %zu bytes", len);
+    return FPC_BULK_INVALID;
+  }
+
+  guint32 event_id, total_len, status;
+  memcpy(&event_id, data, 4);
+  memcpy(&total_len, data + 4, 4);
+  memcpy(&status, data + 8, 4);
+  event_id  = GUINT32_FROM_LE(event_id);
+  total_len = GUINT32_FROM_LE(total_len);
+  status    = GUINT32_FROM_LE(status);
+
+  if (event_id != EVT_TLS)
+  {
+    fpc_dbg(self, "Skipping non-TLS bulk event 0x%x (total_len=%u, status=%u)",
+            event_id, total_len, status);
+    fpc_handle_finger_event(self, event_id);
+    return FPC_BULK_SKIP_EVENT;
+  }
+
+  if (total_len < FPC_HEADER_SIZE)
+  {
+    fpc_warn(self, "Invalid EVT_TLS total_len=%u", total_len);
+    return FPC_BULK_INVALID;
+  }
+
+  gsize payload_total = total_len - FPC_HEADER_SIZE;
+  gsize payload_now   = MIN(len - FPC_HEADER_SIZE, payload_total);
+
+  if (payload_now > 0)
+    BIO_write(self->rbio, data + FPC_HEADER_SIZE, (int)payload_now);
+
+  self->tls_evt_remaining = (guint32)(payload_total - payload_now);
+  return FPC_BULK_TLS_OK;
+}
+
+static gboolean
+fpc_drain_tls_input(FpiDeviceFpcA921 *self)
+{
+  int n;
+  while ((n = SSL_read(self->ssl, self->tls_read_buf,
+                       sizeof(self->tls_read_buf))) > 0)
+  {
+    /* Отбрасываем расшифрованный TLS keepalive */
+  }
+
+  int ssl_err = SSL_get_error(self->ssl, n);
+  if (ssl_err != SSL_ERROR_WANT_READ && ssl_err != SSL_ERROR_WANT_WRITE)
+  {
+    fpc_warn(self, "SSL error while draining input: %d", ssl_err);
+    fpc_tls_cleanup(self);
+    fpc_complete_with_error(self,
+                            g_error_new(FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
+                                        "SSL error: %d", ssl_err));
+    return FALSE;
+  }
+
+  if (BIO_ctrl_pending(self->wbio) > 0)
+    fpc_warn(self, "Unexpected TLS output pending while waiting for finger");
+
+  return TRUE;
+}
+
 /* ============== USB Операции ============== */
 
-/* Отправка Control команды (Host -> Device) */
 static void
 fpc_send_ctrl_cmd(FpiDeviceFpcA921 *self, guint8 request,
                   guint16 value, guint16 index,
@@ -550,7 +778,7 @@ fpc_send_ctrl_cmd(FpiDeviceFpcA921 *self, guint8 request,
     fpc_log_hex(self, "TX", data, len);
 
   transfer = fpi_usb_transfer_new(FP_DEVICE(self));
-  transfer->short_is_error = FALSE; /* Короткие пакеты не считаются ошибкой */
+  transfer->short_is_error = TRUE;
 
   fpi_usb_transfer_fill_control(transfer,
                                 G_USB_DEVICE_DIRECTION_HOST_TO_DEVICE,
@@ -561,36 +789,13 @@ fpc_send_ctrl_cmd(FpiDeviceFpcA921 *self, guint8 request,
   if (data != NULL && len > 0)
     memcpy(transfer->buffer, data, len);
 
-  cancellable = fpi_device_get_cancellable (FP_DEVICE(self));
+  /* Команды CMD_ABORT и CMD_INDICATE_S_STATE должны выполняться даже при отмененном cancellable */
+  if (request != CMD_ABORT && request != CMD_INDICATE_S_STATE)
+    cancellable = fpi_device_get_cancellable(FP_DEVICE(self));
+
   fpi_usb_transfer_submit(transfer, USB_TIMEOUT_MS, cancellable, callback, NULL);
 }
 
-/* Чтение Control команды (Device -> Host) */
-static void
-fpc_recv_ctrl(FpiDeviceFpcA921 *self, guint8 request,
-              guint16 value, guint16 index, gsize len,
-              FpiUsbTransferCallback callback)
-{
-  FpiUsbTransfer *transfer;
-  GCancellable *cancellable = NULL;
-
-  fpc_dbg(self, "CTRL IN: req=0x%02X val=0x%04X idx=0x%04X len=%zu",
-          request, value, index, len);
-
-  transfer = fpi_usb_transfer_new(FP_DEVICE(self));
-  transfer->short_is_error = FALSE;
-
-  fpi_usb_transfer_fill_control(transfer,
-                                G_USB_DEVICE_DIRECTION_DEVICE_TO_HOST,
-                                G_USB_DEVICE_REQUEST_TYPE_VENDOR,
-                                G_USB_DEVICE_RECIPIENT_DEVICE,
-                                request, value, index, len);
-
-  cancellable = fpi_device_get_cancellable (FP_DEVICE(self));
-  fpi_usb_transfer_submit(transfer, USB_TIMEOUT_MS, cancellable, callback, NULL);
-}
-
-/* Чтение Bulk данных (Device -> Host) */
 static void
 fpc_recv_bulk(FpiDeviceFpcA921 *self, gsize len, guint timeout_ms,
               FpiUsbTransferCallback callback)
@@ -602,33 +807,14 @@ fpc_recv_bulk(FpiDeviceFpcA921 *self, gsize len, guint timeout_ms,
 
   transfer = fpi_usb_transfer_new(FP_DEVICE(self));
   transfer->short_is_error = FALSE;
-
   fpi_usb_transfer_fill_bulk(transfer, EP_IN, len);
 
-  cancellable = fpi_device_get_cancellable (FP_DEVICE(self));
+  cancellable = fpi_device_get_cancellable(FP_DEVICE(self));
   fpi_usb_transfer_submit(transfer, timeout_ms, cancellable, callback, NULL);
 }
 
-/* ============== USB Callbacks ============== */
+/* ============== Отмена и дизарм сенсора (CMD_ABORT) ============== */
 
-/* Общий колбэк завершения отправки команды */
-static void
-fpc_ctrl_cmd_cb(FpiUsbTransfer *transfer, FpDevice *device,
-                gpointer user_data, GError *error)
-{
-  FpiDeviceFpcA921 *self = FPI_DEVICE_FPC_A921(device);
-
-  if (error != NULL)
-  {
-    fpc_complete_with_error(self, error);
-    return;
-  }
-
-  fpc_dbg(self, "Control OUT OK");
-  fpc_ssm_next_state(self);
-}
-
-/* Колбэк завершения команды ABORT */
 static void
 fpc_abort_cmd_cb(FpiUsbTransfer *transfer, FpDevice *device,
                  gpointer user_data, GError *error)
@@ -637,33 +823,57 @@ fpc_abort_cmd_cb(FpiUsbTransfer *transfer, FpDevice *device,
 
   if (error != NULL)
   {
-    /* Игнорируем ошибки ABORT - transfer может быть уже отменен */
-    fpc_dbg(self, "ABORT command failed: %s (continuing)", error->message);
+    fpc_dbg(self, "ABORT command ignored error: %s", error->message);
     g_error_free(error);
   }
   else
   {
-    fpc_dbg(self, "ABORT command completed");
+    fpc_dbg(self, "ABORT command completed (sensor disarmed)");
   }
 
-  /* Очищаем TLS если была ошибка при отмене */
-  if (self->cancelling)
+  fpc_complete_with_error(self,
+                          g_error_new(G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                      "Operation was cancelled"));
+
+  if (self->suspending)
   {
-    fpc_tls_cleanup(self);
-    self->tls_ready = FALSE;
+    fpc_send_ctrl_cmd(self, CMD_INDICATE_S_STATE, S_STATE_SX_SLEEP, 0,
+                      NULL, 0, fpc_suspend_sleep_cb);
   }
-
-  /* Завершаем отмену */
-  self->cancelling = FALSE;
-  fpc_set_state(self, FPC_STATE_NONE);
 }
 
-/* Колбэк завершения команды CLR_IMG */
+/*
+ * Переводит драйвер в состояние FPC_STATE_ABORTING и отправляет CMD_ABORT,
+ * сохраняя активную TLS-сессию (если она уже была установлена).
+ */
 static void
-fpc_clr_img_cmd_cb(FpiUsbTransfer *transfer, FpDevice *device,
-                   gpointer user_data, GError *error)
+fpc_abort_and_cancel(FpiDeviceFpcA921 *self)
+{
+  if (self->state == FPC_STATE_ABORTING)
+    return;
+
+  /* Если отмена произошла посреди незаконченного TLS handshake — сбрасываем TLS */
+  if (!self->tls_ready)
+    fpc_tls_cleanup(self);
+
+  fpc_set_state(self, FPC_STATE_ABORTING);
+  fpc_send_ctrl_cmd(self, CMD_ABORT, 0x0001, 0, NULL, 0, fpc_abort_cmd_cb);
+}
+
+/* ============== USB Callbacks ============== */
+
+static void
+fpc_ctrl_cmd_cb(FpiUsbTransfer *transfer, FpDevice *device,
+                gpointer user_data, GError *error)
 {
   FpiDeviceFpcA921 *self = FPI_DEVICE_FPC_A921(device);
+
+  if (fpc_is_cancelled_error(self, error))
+  {
+    g_clear_error(&error);
+    fpc_abort_and_cancel(self);
+    return;
+  }
 
   if (error != NULL)
   {
@@ -674,12 +884,35 @@ fpc_clr_img_cmd_cb(FpiUsbTransfer *transfer, FpDevice *device,
   fpc_ssm_next_state(self);
 }
 
-/* Обработка ответа на CMD_GET_STATE (инициализация) */
+/* Колбэк ожидания 100 мс после отправки CMD_SET_TLS_KEY */
 static void
-fpc_init_get_state_cb(FpiUsbTransfer *transfer, FpDevice *device,
-                      gpointer user_data, GError *error)
+fpc_tls_key_settle_cb(FpDevice *device, gpointer user_data)
 {
   FpiDeviceFpcA921 *self = FPI_DEVICE_FPC_A921(device);
+  GCancellable *cancellable = fpi_device_get_cancellable(device);
+
+  if (self->cancelling ||
+      (cancellable && g_cancellable_is_cancelled(cancellable)))
+  {
+    fpc_abort_and_cancel(self);
+    return;
+  }
+
+  fpc_ssm_next_state(self);
+}
+
+static void
+fpc_set_tls_key_cb(FpiUsbTransfer *transfer, FpDevice *device,
+                   gpointer user_data, GError *error)
+{
+  FpiDeviceFpcA921 *self = FPI_DEVICE_FPC_A921(device);
+
+  if (fpc_is_cancelled_error(self, error))
+  {
+    g_clear_error(&error);
+    fpc_abort_and_cancel(self);
+    return;
+  }
 
   if (error != NULL)
   {
@@ -687,100 +920,166 @@ fpc_init_get_state_cb(FpiUsbTransfer *transfer, FpDevice *device,
     return;
   }
 
-  if (transfer->actual_length >= 34)
-  {
-    const guint8 *state = transfer->buffer;
-
-    memcpy(self->version, state, 4);
-    memcpy(self->model, &state[19], 7);
-    self->model[7] = '\0';
-
-    guint16 vid = state[30] | ((guint16)state[31] << 8);
-    guint16 pid = state[32] | ((guint16)state[33] << 8);
-
-    fpc_dbg(self, "Device: %s v%d.%d.%d.%d (VID:PID=%04X:%04X)",
-            self->model,
-            self->version[0], self->version[1],
-            self->version[2], self->version[3],
-            vid, pid);
-  }
-
-  /* Перед началом сессии очищаем буфер изображения от мусора */
-  fpc_send_ctrl_cmd(self, CMD_CLR_IMG, 0, 0, NULL, 0, fpc_clr_img_cmd_cb);
+  fpi_device_add_timeout(device, TLS_KEY_SETTLE_MS,
+                         fpc_tls_key_settle_cb, NULL, NULL);
 }
 
-/* Обработка ответа на инициализацию сессии */
+/* Разбор ответа EVT_INIT_RESULT (38 байт) после CMD_INIT */
 static void
 fpc_init_session_cb(FpiUsbTransfer *transfer, FpDevice *device,
                     gpointer user_data, GError *error)
 {
   FpiDeviceFpcA921 *self = FPI_DEVICE_FPC_A921(device);
 
-  if (error != NULL)
+  if (fpc_is_cancelled_error(self, error))
   {
-    /* Таймаут здесь нормален, устройство может ничего не ответить сразу */
-    if (g_error_matches(error, G_USB_DEVICE_ERROR,
-                        G_USB_DEVICE_ERROR_TIMED_OUT))
-    {
-      fpc_dbg(self, "Session read timeout (OK)");
-      g_error_free(error);
-    }
-    else
-  {
-      fpc_complete_with_error(self, error);
-      return;
-    }
+    g_clear_error(&error);
+    fpc_abort_and_cancel(self);
+    return;
   }
 
-  fpc_ssm_next_state(self);
+  if (error != NULL)
+  {
+    fpc_complete_with_error(self, error);
+    return;
+  }
+
+  if (transfer->actual_length >= FPC_HEADER_SIZE)
+  {
+    const guint8 *data = transfer->buffer;
+    guint32 event_id, total_len, status;
+    memcpy(&event_id, data, 4);
+    memcpy(&total_len, data + 4, 4);
+    memcpy(&status, data + 8, 4);
+    event_id  = GUINT32_FROM_LE(event_id);
+    total_len = GUINT32_FROM_LE(total_len);
+    status    = GUINT32_FROM_LE(status);
+
+    /* Пропускаем старые события из очереди (например, FINGER_DWN/UP от прошлой сессии) */
+    if (event_id != EVT_INIT_RESULT)
+    {
+      fpc_dbg(self, "Skipping stale event 0x%x (len=%u) while waiting for INIT_RESULT",
+              event_id, total_len);
+      fpc_ssm_run_state(self);
+      return;
+    }
+
+    if (status != 0 || transfer->actual_length < 38)
+    {
+      fpc_complete_with_error(self,
+                              g_error_new(FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
+                                          "Bad INIT_RESULT: status=%u len=%zd",
+                                          status, transfer->actual_length));
+      return;
+    }
+
+    guint16 sensor, hw_id, rw, rh, fw_caps;
+    memcpy(&sensor, data + 12, 2);
+    memcpy(&hw_id, data + 14, 2);
+    memcpy(&rw, data + 16, 2);
+    memcpy(&rh, data + 18, 2);
+    memcpy(&fw_caps, data + 36, 2);
+
+    self->sensor_type = GUINT16_FROM_LE(sensor);
+    self->hw_id       = GUINT16_FROM_LE(hw_id);
+    self->raw_width   = GUINT16_FROM_LE(rw);
+    self->raw_height  = GUINT16_FROM_LE(rh);
+    self->fw_caps     = GUINT16_FROM_LE(fw_caps);
+
+    memcpy(self->firmware, data + 20, 16);
+    self->firmware[16] = '\0';
+
+    fpc_info(self, "Sensor: 0x%04X, HW: 0x%04X, FW: '%s', Caps: 0x%04X, Raw: %ux%u",
+             self->sensor_type, self->hw_id, self->firmware,
+             self->fw_caps, self->raw_width, self->raw_height);
+
+    if (self->raw_width != IMAGE_RAW_WIDTH || self->raw_height != IMAGE_RAW_HEIGHT)
+    {
+      fpc_complete_with_error(self,
+                              g_error_new(FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
+                                          "Unexpected sensor dimensions: %ux%u (expected %dx%d)",
+                                          self->raw_width, self->raw_height,
+                                          IMAGE_RAW_WIDTH, IMAGE_RAW_HEIGHT));
+      return;
+    }
+
+    fpc_ssm_next_state(self);
+    return;
+  }
+
+  fpc_complete_with_error(self,
+                          g_error_new(FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
+                                      "Short packet on INIT_RESULT: %zd bytes",
+                                      transfer->actual_length));
 }
 
-/* Колбэк завершения отправки чанка TLS данных */
 static void
 fpc_tls_send_chunk_cb(FpiUsbTransfer *transfer, FpDevice *device,
                       gpointer user_data, GError *error)
 {
   FpiDeviceFpcA921 *self = FPI_DEVICE_FPC_A921(device);
 
+  if (fpc_is_cancelled_error(self, error))
+  {
+    g_clear_error(&error);
+    fpc_abort_and_cancel(self);
+    return;
+  }
+
   if (error != NULL)
   {
-    g_clear_pointer(&self->tls_send_buf, g_free);
-    self->tls_send_len = 0;
-    self->tls_send_offset = 0;
     fpc_complete_with_error(self, error);
     return;
   }
 
-  /* Проверяем, есть ли еще данные для отправки */
   if (self->tls_send_offset < self->tls_send_len)
   {
-    /* Остаемся в том же состоянии для отправки следующего чанка */
     fpc_ssm_run_state(self);
+    return;
   }
-  else
+
+  g_clear_pointer(&self->tls_send_buf, g_free);
+  self->tls_send_len = 0;
+  self->tls_send_offset = 0;
+
+  if (self->tls_ready)
   {
-    /* Все данные отправлены, чистим буфер и переходим к получению */
-    g_clear_pointer(&self->tls_send_buf, g_free);
-    self->tls_send_len = 0;
-    self->tls_send_offset = 0;
-    fpc_set_state(self, FPC_STATE_TLS_RECV_DATA);
-    fpc_ssm_run_state(self);
+    if (self->current_op == FPC_OP_OPEN)
+    {
+      self->current_op = FPC_OP_NONE;
+      fpc_set_state(self, FPC_STATE_NONE);
+      fpi_device_open_complete(FP_DEVICE(self), NULL);
+    }
+    else
+    {
+      fpc_set_state(self, FPC_STATE_CAPTURE_ARM);
+      fpc_ssm_run_state(self);
+    }
+    return;
   }
+
+  fpc_set_state(self, FPC_STATE_TLS_RECV_DATA);
+  fpc_ssm_run_state(self);
 }
 
-/* Прием TLS данных от устройства */
 static void
 fpc_tls_recv_cb(FpiUsbTransfer *transfer, FpDevice *device,
                 gpointer user_data, GError *error)
 {
   FpiDeviceFpcA921 *self = FPI_DEVICE_FPC_A921(device);
 
+  if (fpc_is_cancelled_error(self, error))
+  {
+    g_clear_error(&error);
+    fpc_abort_and_cancel(self);
+    return;
+  }
+
   if (error != NULL)
   {
     if (g_error_matches(error, G_USB_DEVICE_ERROR,
                         G_USB_DEVICE_ERROR_TIMED_OUT))
     {
-      /* Таймаут - просто возвращаемся к handshake */
       g_error_free(error);
       fpc_set_state(self, FPC_STATE_TLS_DO_HANDSHAKE);
       fpc_ssm_run_state(self);
@@ -792,52 +1091,51 @@ fpc_tls_recv_cb(FpiUsbTransfer *transfer, FpDevice *device,
 
   if (transfer->actual_length > 0)
   {
-    const guint8 *data = transfer->buffer;
-    gsize len = transfer->actual_length;
-
-    /* Пакет может быть обернут в событие EVT_TLS */
-    if (len >= 12 && data[0] == EVT_TLS)
+    FpcBulkResult res = fpc_feed_tls_bulk_packet(self, transfer->buffer,
+                                                 (gsize)transfer->actual_length);
+    if (res == FPC_BULK_SKIP_EVENT)
     {
-      BIO_write(self->rbio, data + 12, (int)(len - 12));
+      /* Пропускаем постороннее событие (например, FINGER_DWN) и читаем дальше */
+      fpc_ssm_run_state(self);
+      return;
     }
-    else
+    if (res == FPC_BULK_INVALID)
     {
-      BIO_write(self->rbio, data, (int)len);
+      fpc_complete_with_error(self,
+                              g_error_new(FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
+                                          "Invalid TLS bulk packet during handshake"));
+      return;
+    }
+
+    if (self->tls_evt_remaining > 0)
+    {
+      fpc_ssm_run_state(self);
+      return;
     }
   }
 
-  /* Возвращаемся к handshake для обработки полученных данных */
   fpc_set_state(self, FPC_STATE_TLS_DO_HANDSHAKE);
   fpc_ssm_run_state(self);
 }
 
-/* Ожидание нажатия пальца */
+/* Ожидание пальца (с расшифровкой TLS keepalive и чистой отменой через CMD_ABORT) */
 static void
 fpc_wait_finger_cb(FpiUsbTransfer *transfer, FpDevice *device,
                    gpointer user_data, GError *error)
 {
   FpiDeviceFpcA921 *self = FPI_DEVICE_FPC_A921(device);
 
-  /* Если была нажата отмена */
-  if (self->cancelling)
+  /* Если операция отменена пользователем или fprintd — дизармим сенсор через CMD_ABORT */
+  if (fpc_is_cancelled_error(self, error))
   {
-    fpc_dbg(self, "Operation cancelled during finger wait");
-    
-    /* Очищаем ошибку если она от отмены */
-    if (error && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
-    {
-      g_error_free(error);
-      error = NULL;
-    }
-    
-    GError *cancel_err = g_error_new(G_IO_ERROR, G_IO_ERROR_CANCELLED, "Cancelled");
-    fpc_complete_with_error(self, cancel_err);
+    g_clear_error(&error);
+    fpc_dbg(self, "Finger wait cancelled, disarming sensor with CMD_ABORT");
+    fpc_abort_and_cancel(self);
     return;
   }
 
   if (error != NULL)
   {
-    /* Обычный таймаут ожидания пальца - просто перезапускаем чтение */
     if (g_error_matches(error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT))
     {
       g_error_free(error);
@@ -845,97 +1143,88 @@ fpc_wait_finger_cb(FpiUsbTransfer *transfer, FpDevice *device,
       return;
     }
 
-    /* Если это отмена - обрабатываем */
-    if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
-    {
-      fpc_dbg(self, "Transfer cancelled");
-      g_error_free(error);
-      GError *cancel_err = g_error_new(G_IO_ERROR, G_IO_ERROR_CANCELLED, "Cancelled");
-      fpc_complete_with_error(self, cancel_err);
-      return;
-    }
-
-    /* Если это ошибка связи (кабель, отключение) - пробуем переинициализировать */
-    fpc_warn(self, "USB Error waiting for finger: %s. Reinitializing.", error->message);
+    fpc_warn(self, "USB Error waiting for finger: %s", error->message);
     fpc_tls_cleanup(self);
-    fpc_set_state(self, FPC_STATE_INIT_INDICATE);
+    fpc_complete_with_error(self, error);
+    return;
+  }
+
+  if (self->tls_evt_remaining > 0)
+  {
+    if (transfer->actual_length > 0)
+    {
+      FpcBulkResult res = fpc_feed_tls_bulk_packet(self, transfer->buffer,
+                                                   (gsize)transfer->actual_length);
+      if (res == FPC_BULK_TLS_OK && !fpc_drain_tls_input(self))
+        return;
+    }
     fpc_ssm_run_state(self);
     return;
   }
 
-  if (transfer->actual_length > 0)
+  if (transfer->actual_length >= FPC_HEADER_SIZE)
   {
-    guint8 event_type = transfer->buffer[0];
+    guint32 event_id;
+    memcpy(&event_id, transfer->buffer, 4);
+    event_id = GUINT32_FROM_LE(event_id);
 
-    fpc_dbg(self, "Event: type=%d", event_type);
+    fpc_dbg(self, "Wait finger event: 0x%x (len=%zd)",
+            event_id, transfer->actual_length);
 
-    switch (event_type)
+    switch (event_id)
     {
       case EVT_TLS:
-        if (transfer->actual_length >= 12)
-        {
-          /* Записываем зашифрованные данные в BIO */
-          BIO_write(self->rbio,
-                    transfer->buffer + 12,
-                    (int)(transfer->actual_length - 12));
-
-          /* Пытаемся расшифровать */
-          SSL_read(self->ssl, self->tls_read_buf, sizeof(self->tls_read_buf));
-        }
+        if (fpc_feed_tls_bulk_packet(self, transfer->buffer,
+                                     (gsize)transfer->actual_length) == FPC_BULK_TLS_OK &&
+            !fpc_drain_tls_input(self))
+          return;
         fpc_ssm_run_state(self);
         break;
 
       case EVT_FINGER_DWN:
+        fpc_handle_finger_event(self, event_id);
+        if (self->state == FPC_STATE_CAPTURE_WAIT_FINGER_UP)
+        {
+          fpc_dbg(self, "Finger still on sensor, waiting for removal");
+          fpc_ssm_run_state(self);
+          break;
+        }
         fpc_dbg(self, "Finger detected!");
-        /* Сообщаем о наличии пальца */
-        fpi_device_report_finger_status(device, FP_FINGER_STATUS_PRESENT);
-        /* Переходим к захвату изображения */
         fpc_ssm_next_state(self);
         break;
 
       case EVT_FINGER_UP:
         fpc_dbg(self, "Finger removed");
-        /* Сообщаем об отсутствии пальца */
-        fpi_device_report_finger_status(device, FP_FINGER_STATUS_NONE);
-        fpc_ssm_run_state(self);
+        fpc_handle_finger_event(self, event_id);
+        if (self->state == FPC_STATE_CAPTURE_WAIT_FINGER_UP)
+          fpc_ssm_next_state(self);
+        else
+          fpc_ssm_run_state(self);
         break;
 
       default:
-        fpc_dbg(self, "Unknown event: %d", event_type);
+        fpc_dbg(self, "Ignoring event 0x%x while waiting for finger", event_id);
         fpc_ssm_run_state(self);
         break;
     }
   }
   else
-{
+  {
     fpc_ssm_run_state(self);
   }
 }
 
-/* Прием пакетов изображения */
+/* Прием зашифрованных пакетов изображения */
 static void
 fpc_recv_image_cb(FpiUsbTransfer *transfer, FpDevice *device,
                   gpointer user_data, GError *error)
 {
   FpiDeviceFpcA921 *self = FPI_DEVICE_FPC_A921(device);
-  const gsize expected_size = IMAGE_HEADER_SIZE +
-    (gsize)IMAGE_RAW_WIDTH * IMAGE_RAW_HEIGHT;
 
-  /* Если операция отменена */
-  if (self->cancelling)
+  if (fpc_is_cancelled_error(self, error))
   {
-    fpc_dbg(self, "Image reception cancelled");
-    
-    /* Очищаем ошибку если она от отмены */
-    if (error && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
-    {
-      g_error_free(error);
-      error = NULL;
-    }
-    
-    GError *cancel_error = g_error_new(G_IO_ERROR, G_IO_ERROR_CANCELLED,
-                                       "Operation cancelled");
-    fpc_complete_with_error(self, cancel_error);
+    g_clear_error(&error);
+    fpc_abort_and_cancel(self);
     return;
   }
 
@@ -948,18 +1237,6 @@ fpc_recv_image_cb(FpiUsbTransfer *transfer, FpDevice *device,
       fpc_ssm_next_state(self);
       return;
     }
-    
-    /* Обработка отмены */
-    if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
-    {
-      fpc_dbg(self, "Image transfer cancelled");
-      g_error_free(error);
-      GError *cancel_error = g_error_new(G_IO_ERROR, G_IO_ERROR_CANCELLED,
-                                         "Operation cancelled");
-      fpc_complete_with_error(self, cancel_error);
-      return;
-    }
-    
     fpc_complete_with_error(self, error);
     return;
   }
@@ -968,55 +1245,39 @@ fpc_recv_image_cb(FpiUsbTransfer *transfer, FpDevice *device,
 
   if (transfer->actual_length > 0)
   {
-    const guint8 *data = transfer->buffer;
-    gsize len = transfer->actual_length;
-
-    if (len >= 12 && data[0] == EVT_TLS)
+    FpcBulkResult res = fpc_feed_tls_bulk_packet(self, transfer->buffer,
+                                                 (gsize)transfer->actual_length);
+    if (res == FPC_BULK_TLS_OK)
     {
-      /* Записываем шифротекст в BIO */
-      int written = BIO_write(self->rbio, data + 12, (int)(len - 12));
-      if (written <= 0) {
-        fpc_warn(self, "BIO_write failed");
-      }
-
-      /* Читаем расшифрованные данные в цикле */
       int n;
-      while ((n = SSL_read(self->ssl, self->tls_read_buf, sizeof(self->tls_read_buf))) > 0)
+      while ((n = SSL_read(self->ssl, self->tls_read_buf,
+                           sizeof(self->tls_read_buf))) > 0)
       {
-        /* Расширяем буфер если нужно */
-        if (self->image_buffer_len + (gsize)n > self->image_buffer_alloc)
+        gsize space_left = sizeof(self->image_buffer) - self->image_buffer_len;
+        gsize to_copy = MIN((gsize)n, space_left);
+        if (to_copy > 0)
         {
-          gsize new_alloc = MAX(self->image_buffer_alloc * 2,
-                                self->image_buffer_len + (gsize)n + 4096);
-          guint8 *new_buf = g_realloc(self->image_buffer, new_alloc);
-          if (!new_buf) {
-            GError *oom_error = g_error_new(G_IO_ERROR, G_IO_ERROR_FAILED,
-                                            "Out of memory");
-            fpc_complete_with_error(self, oom_error);
-            return;
-          }
-          self->image_buffer = new_buf;
-          self->image_buffer_alloc = new_alloc;
+          memcpy(self->image_buffer + self->image_buffer_len,
+                 self->tls_read_buf, to_copy);
+          self->image_buffer_len += to_copy;
         }
-
-        /* Копируем данные */
-        memcpy(self->image_buffer + self->image_buffer_len, self->tls_read_buf, (gsize)n);
-        self->image_buffer_len += (gsize)n;
       }
 
-      /* Проверка ошибок SSL */
       if (n < 0)
       {
         int ssl_err = SSL_get_error(self->ssl, n);
         if (ssl_err != SSL_ERROR_WANT_READ && ssl_err != SSL_ERROR_WANT_WRITE)
         {
-          fpc_warn(self, "SSL decryption error: %d", ssl_err);
-          self->tls_ready = FALSE;
+          fpc_warn(self, "SSL decryption error during image read: %d", ssl_err);
+          fpc_tls_cleanup(self);
+          fpc_complete_with_error(self,
+                                  g_error_new(FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
+                                              "SSL decryption error: %d", ssl_err));
+          return;
         }
       }
 
-      /* Проверка завершения приема изображения */
-      if (self->image_buffer_len >= expected_size)
+      if (self->image_buffer_len >= EXPECTED_IMAGE_SIZE)
       {
         fpc_ssm_next_state(self);
         return;
@@ -1025,12 +1286,11 @@ fpc_recv_image_cb(FpiUsbTransfer *transfer, FpDevice *device,
 
     if (self->image_packet_count >= MAX_IMAGE_PACKETS)
     {
-      fpc_warn(self, "Max image packets reached");
+      fpc_warn(self, "Max image packets (%d) reached", MAX_IMAGE_PACKETS);
       fpc_ssm_next_state(self);
       return;
     }
 
-    /* Читаем следующий пакет */
     fpc_ssm_run_state(self);
   }
   else
@@ -1041,7 +1301,6 @@ fpc_recv_image_cb(FpiUsbTransfer *transfer, FpDevice *device,
 
 /* ============== Машина состояний ============== */
 
-/* Переход к следующему логическому состоянию */
 static void
 fpc_ssm_next_state(FpiDeviceFpcA921 *self)
 {
@@ -1049,16 +1308,16 @@ fpc_ssm_next_state(FpiDeviceFpcA921 *self)
 
   switch (self->state)
   {
-    case FPC_STATE_INIT_INDICATE:
-      next = FPC_STATE_INIT_GET_STATE;
-      break;
-    case FPC_STATE_INIT_GET_STATE:
-      next = FPC_STATE_INIT_SEND_SESSION;
-      break;
     case FPC_STATE_INIT_SEND_SESSION:
       next = FPC_STATE_INIT_RECV_SESSION;
       break;
     case FPC_STATE_INIT_RECV_SESSION:
+      next = FPC_STATE_INIT_INDICATE_S0;
+      break;
+    case FPC_STATE_INIT_INDICATE_S0:
+      next = FPC_STATE_INIT_CLEAR_IMAGE;
+      break;
+    case FPC_STATE_INIT_CLEAR_IMAGE:
       next = FPC_STATE_INIT_SET_TLS_KEY;
       break;
     case FPC_STATE_INIT_SET_TLS_KEY:
@@ -1068,12 +1327,15 @@ fpc_ssm_next_state(FpiDeviceFpcA921 *self)
       next = FPC_STATE_TLS_DO_HANDSHAKE;
       break;
     case FPC_STATE_TLS_DO_HANDSHAKE:
-      return; /* Логика переходов обрабатывается в run_state */
+      return;
     case FPC_STATE_CAPTURE_ARM:
       next = FPC_STATE_CAPTURE_WAIT_FINGER;
       break;
     case FPC_STATE_CAPTURE_WAIT_FINGER:
       next = FPC_STATE_CAPTURE_GET_IMAGE;
+      break;
+    case FPC_STATE_CAPTURE_WAIT_FINGER_UP:
+      next = FPC_STATE_CAPTURE_ARM;
       break;
     case FPC_STATE_CAPTURE_GET_IMAGE:
       next = FPC_STATE_CAPTURE_RECV_IMAGE;
@@ -1096,7 +1358,6 @@ fpc_ssm_next_state(FpiDeviceFpcA921 *self)
   fpc_ssm_run_state(self);
 }
 
-/* Исполнение текущего состояния (выполняет действия) */
 static void
 fpc_ssm_run_state(FpiDeviceFpcA921 *self)
 {
@@ -1106,53 +1367,55 @@ fpc_ssm_run_state(FpiDeviceFpcA921 *self)
 
   switch (self->state)
   {
-    /* ===== Инициализация ===== */
-
-    case FPC_STATE_INIT_INDICATE:
-      /* Отправляем команду индикации состояния сна */
-      fpc_send_ctrl_cmd(self, CMD_INDICATE_S_STATE, 0x0010, 0,
-                        NULL, 0, fpc_ctrl_cmd_cb);
-      break;
-
-    case FPC_STATE_INIT_GET_STATE:
-      /* Запрашиваем статус устройства (версия, модель) */
-      fpc_recv_ctrl(self, CMD_GET_STATE, 0, 0, 76,
-                    fpc_init_get_state_cb);
-      break;
-
+    /* ===== 1. Инициализация сессии и ключей ===== */
     case FPC_STATE_INIT_SEND_SESSION:
-      /* Генерируем случайный ID сессии и отправляем устройству */
       RAND_bytes(self->session_id, sizeof(self->session_id));
-      fpc_log_hex(self, "Session ID", self->session_id,
-                  sizeof(self->session_id));
+      fpc_log_hex(self, "Session ID", self->session_id, sizeof(self->session_id));
       fpc_send_ctrl_cmd(self, CMD_INIT, 0x0001, 0,
                         self->session_id, sizeof(self->session_id),
                         fpc_ctrl_cmd_cb);
       break;
 
     case FPC_STATE_INIT_RECV_SESSION:
-      /* Ожидаем подтверждения от устройства (Bulk read) */
-      fpc_recv_bulk(self, 64, USB_TIMEOUT_MS, fpc_init_session_cb);
+      fpc_recv_bulk(self, USB_BULK_BUF_SIZE, USB_TIMEOUT_MS,
+                    fpc_init_session_cb);
+      break;
+
+    case FPC_STATE_INIT_INDICATE_S0:
+      fpc_send_ctrl_cmd(self, CMD_INDICATE_S_STATE, S_STATE_S0_WAKE, 0,
+                        NULL, 0, fpc_ctrl_cmd_cb);
+      break;
+
+    case FPC_STATE_INIT_CLEAR_IMAGE:
+      fpc_send_ctrl_cmd(self, CMD_CLR_IMG, 0x0000, 0,
+                        NULL, 0, fpc_ctrl_cmd_cb);
       break;
 
     case FPC_STATE_INIT_SET_TLS_KEY:
-      /* Устанавливаем ключи для TLS */
-      fpc_dbg(self, "Setting TLS key");
-      fpc_send_ctrl_cmd(self, CMD_SET_TLS_KEY, 0, 0,
-                        TLS_KEY_DATA, sizeof(TLS_KEY_DATA),
-                        fpc_ctrl_cmd_cb);
+      {
+        guint8 key_blob[TLS_KEY_BLOB_SIZE];
+        if (RAND_bytes(self->psk, TLS_PSK_SIZE) != 1 ||
+            !fpc_make_tls_key_blob(self->psk, key_blob))
+        {
+          g_set_error(&error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,
+                      "Failed to generate sealed TLS PSK blob");
+          fpc_complete_with_error(self, error);
+          return;
+        }
+        fpc_dbg(self, "Sending sealed session TLS key (%d bytes)", TLS_KEY_BLOB_SIZE);
+        fpc_send_ctrl_cmd(self, CMD_SET_TLS_KEY, 0x0000, 0,
+                          key_blob, sizeof(key_blob),
+                          fpc_set_tls_key_cb);
+      }
       break;
 
-    /* ===== TLS Handshake - УПРОЩЕННАЯ ВЕРСИЯ ===== */
-
+    /* ===== 2. TLS Handshake ===== */
     case FPC_STATE_TLS_INIT_CMD:
-      /* Инициализируем OpenSSL структуры локально */
       if (!fpc_tls_init(self, &error))
       {
         fpc_complete_with_error(self, error);
         return;
       }
-      /* Запускаем TLS на устройстве */
       fpc_send_ctrl_cmd(self, CMD_TLS_INIT, 0x0001, 0,
                         NULL, 0, fpc_ctrl_cmd_cb);
       break;
@@ -1160,28 +1423,42 @@ fpc_ssm_run_state(FpiDeviceFpcA921 *self)
     case FPC_STATE_TLS_DO_HANDSHAKE:
       {
         int ret, ssl_err;
-
         self->handshake_iterations++;
 
         if (self->handshake_iterations > MAX_HANDSHAKE_ITERATIONS)
         {
           g_set_error(&error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT,
-                      "TLS handshake timeout");
+                      "TLS handshake exceeded max iterations");
+          fpc_tls_cleanup(self);
           fpc_complete_with_error(self, error);
           return;
         }
 
-        /* Пытаемся выполнить рукопожатие */
         ret = SSL_do_handshake(self->ssl);
         ssl_err = SSL_get_error(self->ssl, ret);
 
         if (ret == 1)
         {
-          /* Успех! */
           self->tls_ready = TRUE;
           fpc_info(self, "TLS established: %s", SSL_get_cipher(self->ssl));
+        }
 
-          /* Если мы в процессе открытия устройства - завершаем открытие */
+        int pending = BIO_ctrl_pending(self->wbio);
+        if (pending > 0)
+        {
+          g_clear_pointer(&self->tls_send_buf, g_free);
+          self->tls_send_buf = g_malloc((gsize)pending);
+          self->tls_send_len = (gsize)BIO_read(self->wbio,
+                                               self->tls_send_buf,
+                                               pending);
+          self->tls_send_offset = 0;
+          fpc_set_state(self, FPC_STATE_TLS_SEND_CHUNKS);
+          fpc_ssm_run_state(self);
+          return;
+        }
+
+        if (self->tls_ready)
+        {
           if (self->current_op == FPC_OP_OPEN)
           {
             self->current_op = FPC_OP_NONE;
@@ -1190,30 +1467,12 @@ fpc_ssm_run_state(FpiDeviceFpcA921 *self)
           }
           else
           {
-            /* Иначе начинаем захват */
             fpc_set_state(self, FPC_STATE_CAPTURE_ARM);
             fpc_ssm_run_state(self);
           }
           return;
         }
 
-        /* Проверяем, есть ли данные для отправки */
-        int pending = BIO_ctrl_pending(self->wbio);
-        if (pending > 0)
-        {
-          /* Читаем данные из wbio */
-          self->tls_send_buf = g_malloc((gsize)pending);
-          self->tls_send_len = (gsize)BIO_read(self->wbio,
-                                               self->tls_send_buf,
-                                               pending);
-          self->tls_send_offset = 0;
-
-          fpc_set_state(self, FPC_STATE_TLS_SEND_CHUNKS);
-          fpc_ssm_run_state(self);
-          return;
-        }
-
-        /* OpenSSL хочет прочитать данные */
         if (ssl_err == SSL_ERROR_WANT_READ)
         {
           fpc_set_state(self, FPC_STATE_TLS_RECV_DATA);
@@ -1221,24 +1480,23 @@ fpc_ssm_run_state(FpiDeviceFpcA921 *self)
           return;
         }
 
-        /* Неустранимая ошибка */
+        char err_buf[256];
+        ERR_error_string_n(ERR_get_error(), err_buf, sizeof(err_buf));
         g_set_error(&error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                    "SSL handshake failed: ssl_err=%d", ssl_err);
-        ERR_print_errors_fp(stderr);
+                    "SSL handshake failed (ssl_err=%d): %s", ssl_err, err_buf);
+        fpc_tls_cleanup(self);
         fpc_complete_with_error(self, error);
       }
       break;
 
     case FPC_STATE_TLS_SEND_CHUNKS:
       {
-        /* Отправляем данные частями (chunks) из-за ограничений устройства */
         gsize remaining = self->tls_send_len - self->tls_send_offset;
         gsize chunk_size = MIN(remaining, TLS_CHUNK_SIZE);
 
         fpc_send_ctrl_cmd(self, CMD_TLS_DATA, 0x0001, 0,
                           self->tls_send_buf + self->tls_send_offset,
                           chunk_size, fpc_tls_send_chunk_cb);
-
         self->tls_send_offset += chunk_size;
       }
       break;
@@ -1248,298 +1506,333 @@ fpc_ssm_run_state(FpiDeviceFpcA921 *self)
                     fpc_tls_recv_cb);
       break;
 
-    /* ===== Захват изображения ===== */
-
+    /* ===== 3. Захват изображения ===== */
     case FPC_STATE_CAPTURE_ARM:
-      /* Переводим сенсор в режим ожидания пальца */
       fpc_dbg(self, "Arming sensor");
+      self->tls_evt_remaining = 0;
+      self->finger_on_sensor = FALSE;
+      fpi_device_report_finger_status(FP_DEVICE(self), FP_FINGER_STATUS_NEEDED);
       fpc_send_ctrl_cmd(self, CMD_ARM, 0x0001, 0,
                         self->session_id, sizeof(self->session_id),
                         fpc_ctrl_cmd_cb);
       break;
 
     case FPC_STATE_CAPTURE_WAIT_FINGER:
-      /* Ждем события по Bulk EP */
-      fpc_recv_bulk(self, 64, FINGER_TIMEOUT_MS, fpc_wait_finger_cb);
+      fpc_recv_bulk(self, USB_BULK_BUF_SIZE, FINGER_TIMEOUT_MS,
+                    fpc_wait_finger_cb);
+      break;
+
+    case FPC_STATE_CAPTURE_WAIT_FINGER_UP:
+      fpc_ssm_next_state(self);
       break;
 
     case FPC_STATE_CAPTURE_GET_IMAGE:
-      /* Даем команду передать изображение */
-      fpc_dbg(self, "Getting image");
+      fpc_dbg(self, "Requesting image");
       self->image_buffer_len = 0;
       self->image_packet_count = 0;
-      fpc_send_ctrl_cmd(self, CMD_GET_IMG, 0, 0, NULL, 0,
+      self->tls_evt_remaining = 0;
+      fpc_send_ctrl_cmd(self, CMD_GET_IMG, 0x0000, 0, NULL, 0,
                         fpc_ctrl_cmd_cb);
       break;
 
     case FPC_STATE_CAPTURE_RECV_IMAGE:
-      /* Читаем пакеты изображения */
       fpc_recv_bulk(self, USB_BULK_BUF_SIZE, IMAGE_TIMEOUT_MS,
                     fpc_recv_image_cb);
       break;
 
     case FPC_STATE_CAPTURE_CLEAR_IMAGE:
-      /* Очищаем память сенсора после чтения */
-      fpc_send_ctrl_cmd(self, CMD_CLR_IMG, 0, 0, NULL, 0,
+      fpc_send_ctrl_cmd(self, CMD_CLR_IMG, 0x0000, 0, NULL, 0,
                         fpc_ctrl_cmd_cb);
       break;
 
     case FPC_STATE_CAPTURE_PROCESS:
-      /* Обрабатываем полученные данные */
       fpc_process_captured_image(self);
       break;
 
+    case FPC_STATE_ABORTING:
     case FPC_STATE_NONE:
       break;
   }
 }
 
-/* ============== Обработка изображения ============== */
+/* ============== Обработка изображения и сопоставление ============== */
 
-/* Запуск захвата изображения (API) */
 static void
-fpc_dev_capture(FpDevice *device)
+fpc_start_operation(FpiDeviceFpcA921 *self, FpcOperation op)
 {
-  FpiDeviceFpcA921 *self = FPI_DEVICE_FPC_A921(device);
+  self->current_op = op;
+  self->cancelling = FALSE;
+  self->finger_on_sensor = FALSE;
+  self->has_last_sample = FALSE;
 
-  fpc_dbg(self, "Starting capture");
-
-  self->current_op = FPC_OP_CAPTURE;
-
-  /* Если TLS уже поднят, пропускаем инициализацию */
   if (self->tls_ready)
-  {
     fpc_set_state(self, FPC_STATE_CAPTURE_ARM);
-    fpc_ssm_run_state(self);
-  }
   else
-{
-    /* Иначе поднимаем сессию с нуля */
-    fpc_set_state(self, FPC_STATE_INIT_INDICATE);
-    fpc_ssm_run_state(self);
-  }
+    fpc_set_state(self, FPC_STATE_INIT_SEND_SESSION);
+
+  fpc_ssm_run_state(self);
 }
 
-/* Обработка принятого изображения: поворот, распознавание, сохранение */
+static gboolean
+fpc_match_print(FpiDeviceFpcA921 *self, FpPrint *print,
+                FpiCustomFeatures *features, gint *best_score_out)
+{
+  g_autoptr(GVariant) data = NULL;
+  gint best_score = 0;
+
+  g_object_get(print, "fpi-data", &data, NULL);
+  if (!data)
+    return FALSE;
+
+  if (g_variant_is_of_type(data, G_VARIANT_TYPE("aay")))
+  {
+    GVariantIter iter;
+    GVariant *child;
+    g_variant_iter_init(&iter, data);
+    while ((child = g_variant_iter_next_value(&iter)) != NULL)
+    {
+      g_autoptr(GBytes) bytes = g_variant_get_data_as_bytes(child);
+      FpiCustomFeatures *enrolled = fpi_custom_features_deserialize(bytes);
+      if (enrolled)
+      {
+        gint score = fpi_custom_match(enrolled, features);
+        if (score > best_score)
+          best_score = score;
+        fpi_custom_features_free(enrolled);
+      }
+      g_variant_unref(child);
+    }
+  }
+  else if (g_variant_is_of_type(data, G_VARIANT_TYPE_BYTESTRING))
+  {
+    g_autoptr(GBytes) bytes = g_variant_get_data_as_bytes(data);
+    FpiCustomFeatures *enrolled = fpi_custom_features_deserialize(bytes);
+    if (enrolled)
+    {
+      best_score = fpi_custom_match(enrolled, features);
+      fpi_custom_features_free(enrolled);
+    }
+  }
+  else
+  {
+    fpc_warn(self, "Unsupported fpi-data GVariant type: %s",
+             g_variant_get_type_string(data));
+    return FALSE;
+  }
+
+  if (best_score_out)
+    *best_score_out = best_score;
+  return TRUE;
+}
+
 static void
 fpc_process_captured_image(FpiDeviceFpcA921 *self)
 {
   FpDevice *device = FP_DEVICE(self);
-  const gsize expected_size = IMAGE_HEADER_SIZE +
-    (gsize)IMAGE_RAW_WIDTH * IMAGE_RAW_HEIGHT;
   GError *error = NULL;
 
-  fpc_dbg(self, "Processing image: %zu bytes", self->image_buffer_len);
+  fpc_dbg(self, "Processing decrypted image buffer: %zu bytes",
+          self->image_buffer_len);
 
-  /* Проверка размера */
-  if (self->image_buffer_len < expected_size)
+  if (self->image_buffer_len < EXPECTED_IMAGE_SIZE)
   {
     g_set_error(&error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_INVALID,
                 "Incomplete image: %zu < %zu",
-                self->image_buffer_len, expected_size);
+                self->image_buffer_len, (gsize)EXPECTED_IMAGE_SIZE);
     fpc_complete_with_error(self, error);
     return;
   }
 
-  /* Выделяем память под развернутое изображение */
-  guint8 *rotated = g_malloc(IMAGE_WIDTH * IMAGE_HEIGHT);
-  const guint8 *raw_data = self->image_buffer + IMAGE_HEADER_SIZE;
-  fpc_rotate_90_ccw(raw_data, rotated, IMAGE_RAW_WIDTH, IMAGE_RAW_HEIGHT);
+  guint32 evt_id, total_len, status;
+  memcpy(&evt_id, self->image_buffer, 4);
+  memcpy(&total_len, self->image_buffer + 4, 4);
+  memcpy(&status, self->image_buffer + 8, 4);
+  evt_id    = GUINT32_FROM_LE(evt_id);
+  total_len = GUINT32_FROM_LE(total_len);
+  status    = GUINT32_FROM_LE(status);
 
-  /* Логика в зависимости от текущей операции */
+  if (evt_id != EVT_IMG || status != 0)
+  {
+    g_set_error(&error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
+                "Bad image event header: id=0x%x total_len=%u status=%u",
+                evt_id, total_len, status);
+    fpc_complete_with_error(self, error);
+    return;
+  }
+
+  g_autofree guint8 *rotated = g_malloc(IMAGE_WIDTH * IMAGE_HEIGHT);
+  const guint8 *raw_pixels = self->image_buffer + IMAGE_HEADER_SIZE;
+  fpc_rotate_90_ccw(raw_pixels, rotated, IMAGE_RAW_WIDTH, IMAGE_RAW_HEIGHT);
+
   switch (self->current_op)
   {
-    /* Простой захват (для теста или UI) */
     case FPC_OP_CAPTURE:
       {
         FpImage *img = fp_image_new(IMAGE_WIDTH, IMAGE_HEIGHT);
         memcpy(img->data, rotated, IMAGE_WIDTH * IMAGE_HEIGHT);
         img->ppmm = SENSOR_DPI / 25.4;
-        g_free(rotated);
 
-        self->current_op = FPC_OP_NONE;
-        fpc_set_state(self, FPC_STATE_NONE);
+        fpc_operation_done(self);
         fpi_device_capture_complete(device, img, NULL);
         return;
       }
 
-    /* Запись отпечатка (Enroll) */
     case FPC_OP_ENROLL:
       {
-        /* Извлекаем особенности (SIFT/Features) */
-        FpiCustomFeatures *features = fpi_custom_extract_features(
-          rotated, IMAGE_WIDTH, IMAGE_HEIGHT
-        );
-
-        gsize feature_count = features ? fpi_custom_features_get_count(features) : 0;
-        fpc_dbg(self, "Extracted %zu features", feature_count);
-
-        if (feature_count < FPI_CUSTOM_MIN_FEATURES)
+        if (!fpc_check_image_quality(rotated, IMAGE_WIDTH, IMAGE_HEIGHT))
         {
-          fpi_custom_features_free(features);
-          g_free(rotated);
-
-          /* Используем FP_DEVICE_RETRY для retry-ошибок */
-          GError *retry_error = g_error_new(FP_DEVICE_RETRY,
-                                            FP_DEVICE_RETRY_TOO_SHORT,
-                                            "Poor image quality, please try again");
-          
-          fpc_warn(self, "Not enough features, retrying");
-          fpi_device_enroll_progress(device, self->enroll_stage, NULL, retry_error);
-
-          fpc_set_state(self, FPC_STATE_CAPTURE_ARM);
-          fpc_ssm_run_state(self);
+          fpc_enroll_retry(self, self->enroll_stage,
+                           FP_DEVICE_RETRY_CENTER_FINGER,
+                           "Low contrast image, please center and press the finger");
           return;
         }
 
-        /* Добавляем образец в массив */
-        g_ptr_array_add(self->enroll_samples, features);
-        self->enroll_stage++;
+        FpiCustomFeatures *features = fpi_custom_extract_features(
+          rotated, IMAGE_WIDTH, IMAGE_HEIGHT
+        );
+        gsize feature_count = features ? fpi_custom_features_get_count(features) : 0;
+        fpc_dbg(self, "Extracted %zu features", feature_count);
 
+        if (feature_count < FPC_MIN_KEYPOINTS)
+        {
+          fpi_custom_features_free(features);
+          fpc_enroll_retry(self, self->enroll_stage,
+                           FP_DEVICE_RETRY_CENTER_FINGER,
+                           "Not enough features, please center the finger");
+          return;
+        }
+
+        if (self->has_last_sample &&
+            fpc_image_mean_diff(self->last_sample, rotated,
+                                IMAGE_WIDTH * IMAGE_HEIGHT) < FPC_MAX_SAMPLE_DIFF)
+        {
+          fpi_custom_features_free(features);
+          fpc_enroll_retry(self, self->enroll_stage,
+                           FP_DEVICE_RETRY_REMOVE_FINGER,
+                           "Samples are too similar, please lift and replace the finger at a slightly different position");
+          return;
+        }
+
+        if (self->enroll_samples->len > 0)
+        {
+          FpiCustomFeatures *prev = g_ptr_array_index(
+            self->enroll_samples, self->enroll_samples->len - 1
+          );
+          gint match_score = fpi_custom_match(prev, features);
+          fpc_dbg(self, "Enroll diversity score: %d (max %d)",
+                  match_score, FPC_MAX_SAMPLE_MATCH_SCORE);
+          if (match_score >= FPC_MAX_SAMPLE_MATCH_SCORE)
+          {
+            fpi_custom_features_free(features);
+            fpc_enroll_retry(self, self->enroll_stage,
+                             FP_DEVICE_RETRY_REMOVE_FINGER,
+                             "Samples are too similar, please lift and replace the finger at a slightly different position");
+            return;
+          }
+        }
+
+        g_ptr_array_add(self->enroll_samples, features);
+        memcpy(self->last_sample, rotated, IMAGE_WIDTH * IMAGE_HEIGHT);
+        self->has_last_sample = TRUE;
+        self->enroll_stage++;
         fpc_dbg(self, "Enroll stage %d/%d complete",
                 self->enroll_stage, ENROLL_STAGES);
 
         if (self->enroll_stage >= ENROLL_STAGES)
         {
-          /* Выбираем лучший образец с макс. числом особенностей */
-          FpiCustomFeatures *best = NULL;
-          gsize best_count = 0;
-
-          for (guint i = 0; i < self->enroll_samples->len; i++)
+          if (self->enroll_samples->len == 0)
           {
-            FpiCustomFeatures *f = g_ptr_array_index(
-              self->enroll_samples, i
-            );
-            gsize count = fpi_custom_features_get_count(f);
-            if (count > best_count)
-            {
-              best_count = count;
-              best = f;
-            }
-          }
-
-          if (!best)
-          {
-            g_set_error(&error, FP_DEVICE_ERROR,
-                        FP_DEVICE_ERROR_GENERAL,
-                        "No valid samples");
-            g_free(rotated);
+            g_set_error(&error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,
+                        "No valid enroll samples collected");
             fpc_complete_with_error(self, error);
             return;
           }
 
-          /* Сериализуем и сохраняем */
-          GBytes *data = fpi_custom_features_serialize(best);
+          GVariantBuilder builder;
+          g_variant_builder_init(&builder, G_VARIANT_TYPE("aay"));
+          for (guint i = 0; i < self->enroll_samples->len; i++)
+          {
+            FpiCustomFeatures *f = g_ptr_array_index(self->enroll_samples, i);
+            g_autoptr(GBytes) sample_bytes = fpi_custom_features_serialize(f);
+            GVariant *child = g_variant_new_from_bytes(
+              G_VARIANT_TYPE_BYTESTRING, sample_bytes, TRUE
+            );
+            g_variant_builder_add_value(&builder, child);
+          }
+
           FpPrint *print = NULL;
           fpi_device_get_enroll_data(device, &print);
-
           fpi_print_set_type(print, FPI_PRINT_RAW);
 
-          GVariant *variant = g_variant_new_from_bytes(
-            G_VARIANT_TYPE_BYTESTRING, data, TRUE
-          );
+          GVariant *variant = g_variant_builder_end(&builder);
           g_object_set(print, "fpi-data", variant, NULL);
 
-          g_bytes_unref(data);
           g_ptr_array_set_size(self->enroll_samples, 0);
-
-          self->current_op = FPC_OP_NONE;
-          fpc_set_state(self, FPC_STATE_NONE);
+          self->has_last_sample = FALSE;
+          fpc_operation_done(self);
           fpi_device_enroll_complete(device, g_object_ref(print), NULL);
         }
         else
-      {
-          /* Переход к следующему этапу */
-          fpi_device_enroll_progress(device, self->enroll_stage,
-                                     NULL, NULL);
-          fpc_set_state(self, FPC_STATE_CAPTURE_ARM);
+        {
+          fpi_device_enroll_progress(device, self->enroll_stage, NULL, NULL);
+          fpi_device_report_finger_status(device, FP_FINGER_STATUS_NONE);
+          fpc_set_state(self, FPC_STATE_CAPTURE_WAIT_FINGER_UP);
           fpc_ssm_run_state(self);
         }
       }
       break;
 
-    /* Верификация (Verify) */
     case FPC_OP_VERIFY:
       {
         FpPrint *enrolled = NULL;
-        GVariant *enrolled_data = NULL;
-        FpiMatchResult result = FPI_MATCH_FAIL;
+        gint score = 0;
 
         FpiCustomFeatures *features = fpi_custom_extract_features(
           rotated, IMAGE_WIDTH, IMAGE_HEIGHT
         );
-
         gsize feature_count = features ? fpi_custom_features_get_count(features) : 0;
         fpc_dbg(self, "Extracted %zu features", feature_count);
 
-        if (!features || feature_count < FPI_CUSTOM_MIN_FEATURES)
+        if (!features || feature_count < FPC_MIN_KEYPOINTS)
         {
           fpi_custom_features_free(features);
-          g_free(rotated);
-
-          /* Используем FP_DEVICE_RETRY для retry-ошибок */
           GError *retry_error = g_error_new(FP_DEVICE_RETRY,
-                                            FP_DEVICE_RETRY_TOO_SHORT,
-                                            "Could not extract features");
-          
+                                            FP_DEVICE_RETRY_CENTER_FINGER,
+                                            "Could not extract enough features");
           fpi_device_verify_report(device, FPI_MATCH_ERROR, NULL, retry_error);
-
-          self->current_op = FPC_OP_NONE;
-          fpc_set_state(self, FPC_STATE_NONE);
+          fpc_operation_done(self);
           fpi_device_verify_complete(device, NULL);
           return;
         }
 
-        /* Получаем сохраненный шаблон */
         fpi_device_get_verify_data(device, &enrolled);
-        g_object_get(enrolled, "fpi-data", &enrolled_data, NULL);
-
-        if (!enrolled_data)
+        if (!fpc_match_print(self, enrolled, features, &score))
         {
           fpi_custom_features_free(features);
-          g_free(rotated);
-
           fpi_device_verify_report(device, FPI_MATCH_ERROR, NULL,
                                    g_error_new(FP_DEVICE_ERROR,
                                                FP_DEVICE_ERROR_DATA_INVALID,
-                                               "Enrolled print has no data"));
-
-          self->current_op = FPC_OP_NONE;
-          fpc_set_state(self, FPC_STATE_NONE);
+                                               "Enrolled print has invalid data"));
+          fpc_operation_done(self);
           fpi_device_verify_complete(device, NULL);
           return;
         }
 
-        /* Десериализация и сравнение */
-        GBytes *bytes = g_variant_get_data_as_bytes(enrolled_data);
-        FpiCustomFeatures *enrolled_features =
-          fpi_custom_features_deserialize(bytes);
-
-        if (enrolled_features)
-        {
-          gint score = fpi_custom_match(enrolled_features, features);
-          fpc_dbg(self, "Verify score: %d (threshold: %d)",
-                  score, FPI_CUSTOM_MATCH_THRESHOLD);
-
-          result = (score >= FPI_CUSTOM_MATCH_THRESHOLD)
-            ? FPI_MATCH_SUCCESS : FPI_MATCH_FAIL;
-
-          fpi_custom_features_free(enrolled_features);
-        }
-
-        g_bytes_unref(bytes);
         fpi_custom_features_free(features);
+        fpc_dbg(self, "Verify best score: %d (threshold: %d)",
+                score, self->score_threshold);
+
+        FpiMatchResult result = (score >= self->score_threshold)
+          ? FPI_MATCH_SUCCESS : FPI_MATCH_FAIL;
 
         fpi_device_verify_report(device, result,
-                                 (result == FPI_MATCH_SUCCESS) ? enrolled : NULL, NULL);
-
-        self->current_op = FPC_OP_NONE;
-        fpc_set_state(self, FPC_STATE_NONE);
+                                 (result == FPI_MATCH_SUCCESS) ? enrolled : NULL,
+                                 NULL);
+        fpc_operation_done(self);
         fpi_device_verify_complete(device, NULL);
       }
       break;
 
-    /* Идентификация (Identify) */
     case FPC_OP_IDENTIFY:
       {
         GPtrArray *prints = NULL;
@@ -1549,90 +1842,57 @@ fpc_process_captured_image(FpiDeviceFpcA921 *self)
         FpiCustomFeatures *features = fpi_custom_extract_features(
           rotated, IMAGE_WIDTH, IMAGE_HEIGHT
         );
-
         gsize feature_count = features ? fpi_custom_features_get_count(features) : 0;
         fpc_dbg(self, "Extracted %zu features", feature_count);
 
-        if (!features || feature_count < FPI_CUSTOM_MIN_FEATURES)
+        if (!features || feature_count < FPC_MIN_KEYPOINTS)
         {
           fpi_custom_features_free(features);
-          g_free(rotated);
-
-          /* Используем FP_DEVICE_RETRY для retry-ошибок */
           GError *retry_error = g_error_new(FP_DEVICE_RETRY,
-                                            FP_DEVICE_RETRY_TOO_SHORT,
-                                            "Could not extract features");
-          
+                                            FP_DEVICE_RETRY_CENTER_FINGER,
+                                            "Could not extract enough features");
           fpi_device_identify_report(device, NULL, NULL, retry_error);
-
-          self->current_op = FPC_OP_NONE;
-          fpc_set_state(self, FPC_STATE_NONE);
+          fpc_operation_done(self);
           fpi_device_identify_complete(device, NULL);
           return;
         }
 
-        /* Получаем базу для поиска */
         fpi_device_get_identify_data(device, &prints);
-
         if (!prints || prints->len == 0)
         {
           fpi_custom_features_free(features);
-          g_free(rotated);
-
           fpi_device_identify_report(device, NULL, NULL, NULL);
-
-          self->current_op = FPC_OP_NONE;
-          fpc_set_state(self, FPC_STATE_NONE);
+          fpc_operation_done(self);
           fpi_device_identify_complete(device, NULL);
           return;
         }
 
         fpc_dbg(self, "Identifying against %u prints", prints->len);
-
-        /* Перебор всех сохраненных отпечатков */
         for (guint i = 0; i < prints->len; i++)
         {
           FpPrint *print = g_ptr_array_index(prints, i);
-          GVariant *data = NULL;
-
-          g_object_get(print, "fpi-data", &data, NULL);
-          if (!data) continue;
-
-          GBytes *bytes = g_variant_get_data_as_bytes(data);
-          FpiCustomFeatures *enrolled =
-            fpi_custom_features_deserialize(bytes);
-
-          if (enrolled)
+          gint score = 0;
+          if (fpc_match_print(self, print, features, &score))
           {
-            gint score = fpi_custom_match(enrolled, features);
-            fpc_dbg(self, "Print %u: score=%d", i, score);
-
+            fpc_dbg(self, "Print %u: best score=%d", i, score);
             if (score > best_score)
             {
               best_score = score;
               match = print;
             }
-
-            fpi_custom_features_free(enrolled);
           }
-
-          g_bytes_unref(bytes);
         }
 
-        fpc_dbg(self, "Best score: %d", best_score);
+        fpc_dbg(self, "Identify overall best score: %d (threshold: %d)",
+                best_score, self->score_threshold);
         fpi_custom_features_free(features);
 
-        /* Проверка на лучший результат */
-        if (best_score >= FPI_CUSTOM_MATCH_THRESHOLD && match)
-        {
+        if (best_score >= self->score_threshold && match)
           fpi_device_identify_report(device, match, match, NULL);
-        }
         else
-      {
           fpi_device_identify_report(device, NULL, NULL, NULL);
-        }
-        self->current_op = FPC_OP_NONE;
-        fpc_set_state(self, FPC_STATE_NONE);
+
+        fpc_operation_done(self);
         fpi_device_identify_complete(device, NULL);
       }
       break;
@@ -1641,13 +1901,10 @@ fpc_process_captured_image(FpiDeviceFpcA921 *self)
       fpc_warn(self, "Unexpected operation in CAPTURE_PROCESS");
       break;
   }
-
-  g_free(rotated);
 }
 
 /* ============== Операции устройства (API libfprint) ============== */
 
-/* Открытие устройства */
 static void
 fpc_dev_open(FpDevice *device)
 {
@@ -1656,276 +1913,214 @@ fpc_dev_open(FpDevice *device)
   GUsbDevice *usb_dev;
 
   fpc_dbg(self, "Opening device");
-
   usb_dev = fpi_device_get_usb_device(device);
 
-  /* Захватываем интерфейс USB */
+  guint64 driver_data = fpi_device_get_driver_data(device);
+  if (driver_data > 0)
+  {
+    self->score_threshold = (gint)driver_data;
+    fpc_dbg(self, "Using match threshold %d (driver data)", self->score_threshold);
+  }
+
+  if (!g_usb_device_reset(usb_dev, &error))
+  {
+    fpc_warn(self, "USB reset failed (ignoring): %s", error->message);
+    g_clear_error(&error);
+  }
+
   if (!g_usb_device_claim_interface(usb_dev, 0, 0, &error))
   {
     fpi_device_open_complete(device, error);
     return;
   }
 
-  /* Выделяем память под изображение с правильным размером */
-  const gsize expected_size = IMAGE_HEADER_SIZE +
-    (gsize)IMAGE_RAW_WIDTH * IMAGE_RAW_HEIGHT;
-  self->image_buffer_alloc = expected_size + 1024; /* С запасом */
-  self->image_buffer = g_malloc(self->image_buffer_alloc);
   self->image_buffer_len = 0;
-
-  self->enroll_samples = g_ptr_array_new_with_free_func(
-    (GDestroyNotify)fpi_custom_features_free
-  );
-
-  /* Пытаемся сбросить устройство */
-  if (!g_usb_device_reset(usb_dev, &error))
+  if (!self->enroll_samples)
   {
-    fpc_warn(self, "USB reset failed: %s", error->message);
-    g_error_free(error);
+    self->enroll_samples = g_ptr_array_new_with_free_func(
+      (GDestroyNotify)fpi_custom_features_free
+    );
   }
 
-  /* Запускаем инициализацию и TLS handshake */
-  self->current_op = FPC_OP_OPEN;
-  fpc_set_state(self, FPC_STATE_INIT_INDICATE);
-  fpc_ssm_run_state(self);
+  fpc_start_operation(self, FPC_OP_OPEN);
 }
 
-/* Закрытие устройства */
 static void
-fpc_dev_close(FpDevice *device)
+fpc_close_sleep_cb(FpiUsbTransfer *transfer, FpDevice *device,
+                   gpointer user_data, GError *error)
 {
   FpiDeviceFpcA921 *self = FPI_DEVICE_FPC_A921(device);
-  GError *error = NULL;
+  GError *rel_error = NULL;
   GUsbDevice *usb_dev;
 
-  fpc_dbg(self, "Closing device");
+  if (error)
+    g_error_free(error);
 
-  /* Чистим TLS */
   fpc_tls_cleanup(self);
-
-  /* Освобождаем буферы */
-  g_clear_pointer(&self->image_buffer, g_free);
-  self->image_buffer_alloc = 0;
   self->image_buffer_len = 0;
 
-  /* Чистим массив enroll */
   if (self->enroll_samples)
   {
     g_ptr_array_free(self->enroll_samples, TRUE);
     self->enroll_samples = NULL;
   }
 
-  /* Отпускаем интерфейс USB */
   usb_dev = fpi_device_get_usb_device(device);
-  g_usb_device_release_interface(usb_dev, 0, 0, &error);
-
-  fpi_device_close_complete(device, error);
+  g_usb_device_release_interface(usb_dev, 0, 0, &rel_error);
+  fpi_device_close_complete(device, rel_error);
 }
 
-/* Начало записи отпечатка */
+static void
+fpc_close_abort_cb(FpiUsbTransfer *transfer, FpDevice *device,
+                   gpointer user_data, GError *error)
+{
+  FpiDeviceFpcA921 *self = FPI_DEVICE_FPC_A921(device);
+
+  if (error)
+    g_error_free(error);
+
+  fpc_send_ctrl_cmd(self, CMD_INDICATE_S_STATE, S_STATE_SX_SLEEP, 0,
+                    NULL, 0, fpc_close_sleep_cb);
+}
+
+static void
+fpc_dev_close(FpDevice *device)
+{
+  FpiDeviceFpcA921 *self = FPI_DEVICE_FPC_A921(device);
+
+  fpc_dbg(self, "Closing device (sending ABORT + SX sleep)");
+  fpc_send_ctrl_cmd(self, CMD_ABORT, 0x0001, 0,
+                    NULL, 0, fpc_close_abort_cb);
+}
+
 static void
 fpc_dev_enroll(FpDevice *device)
 {
   FpiDeviceFpcA921 *self = FPI_DEVICE_FPC_A921(device);
-  FpPrint *print = NULL;
 
   fpc_dbg(self, "Starting enroll");
-
-  fpi_device_get_enroll_data(device, &print);
-  if (print)
-  {
-    const gchar *username = fp_print_get_username(print);
-    FpFinger finger = fp_print_get_finger(print);
-    fpc_dbg(self, "Enroll template from fprintd: username: '%s', finger: %d",
-            username ? username : "(NULL)", finger);
-  }
-  else
-{
-    fpc_warn(self, "No enroll template from fprintd!");
-  }
-
-  /* Сброс состояния записи */
   g_ptr_array_set_size(self->enroll_samples, 0);
   self->enroll_stage = 0;
 
-  self->current_op = FPC_OP_ENROLL;
-
-  /* Проверяем TLS */
-  if (self->tls_ready)
-  {
-    fpc_set_state(self, FPC_STATE_CAPTURE_ARM);
-    fpc_ssm_run_state(self);
-  }
-  else
-{
-    fpc_set_state(self, FPC_STATE_INIT_INDICATE);
-    fpc_ssm_run_state(self);
-  }
+  fpc_start_operation(self, FPC_OP_ENROLL);
 }
 
-/* Верификация */
 static void
 fpc_dev_verify(FpDevice *device)
 {
   FpiDeviceFpcA921 *self = FPI_DEVICE_FPC_A921(device);
 
   fpc_dbg(self, "Starting verify");
-
-  self->current_op = FPC_OP_VERIFY;
-
-  if (self->tls_ready)
-  {
-    fpc_set_state(self, FPC_STATE_CAPTURE_ARM);
-    fpc_ssm_run_state(self);
-  }
-  else
-{
-    fpc_set_state(self, FPC_STATE_INIT_INDICATE);
-    fpc_ssm_run_state(self);
-  }
+  fpc_start_operation(self, FPC_OP_VERIFY);
 }
 
-/* Идентификация */
 static void
 fpc_dev_identify(FpDevice *device)
 {
   FpiDeviceFpcA921 *self = FPI_DEVICE_FPC_A921(device);
 
   fpc_dbg(self, "Starting identify");
-
-  self->current_op = FPC_OP_IDENTIFY;
-
-  if (self->tls_ready)
-  {
-    fpc_set_state(self, FPC_STATE_CAPTURE_ARM);
-    fpc_ssm_run_state(self);
-  }
-  else
-{
-    fpc_set_state(self, FPC_STATE_INIT_INDICATE);
-    fpc_ssm_run_state(self);
-  }
+  fpc_start_operation(self, FPC_OP_IDENTIFY);
 }
 
-/* Suspend устройства */
+static void
+fpc_dev_capture(FpDevice *device)
+{
+  FpiDeviceFpcA921 *self = FPI_DEVICE_FPC_A921(device);
+
+  fpc_dbg(self, "Starting capture");
+  fpc_start_operation(self, FPC_OP_CAPTURE);
+}
+
+static void
+fpc_suspend_sleep_cb(FpiUsbTransfer *transfer, FpDevice *device,
+                     gpointer user_data, GError *error)
+{
+  FpiDeviceFpcA921 *self = FPI_DEVICE_FPC_A921(device);
+  GError *suspend_error = NULL;
+
+  if (error)
+    g_error_free(error);
+
+  if (self->suspending)
+  {
+    self->suspending = FALSE;
+    suspend_error = g_error_new(FP_DEVICE_ERROR, FP_DEVICE_ERROR_BUSY,
+                                "Suspended during active operation");
+  }
+
+  self->cancelling = FALSE;
+  fpc_tls_cleanup(self);
+  fpi_device_suspend_complete(device, suspend_error);
+}
+
 static void
 fpc_dev_suspend(FpDevice *device)
 {
   FpiDeviceFpcA921 *self = FPI_DEVICE_FPC_A921(device);
-  
+
   fpc_dbg(self, "Suspending device");
-  
-  /* Отменяем текущую операцию если есть */
+
   if (self->state != FPC_STATE_NONE)
   {
-    self->cancelling = TRUE;
-    fpc_send_ctrl_cmd(self, CMD_ABORT, 0x0001, 0, NULL, 0, NULL);
+    self->suspending = TRUE;
+    fpc_dev_cancel(device);
+    return;
   }
-  
-  /* Очищаем TLS сессию */
-  fpc_tls_cleanup(self);
-  
-  fpi_device_suspend_complete(device, NULL);
+
+  fpc_send_ctrl_cmd(self, CMD_INDICATE_S_STATE, S_STATE_SX_SLEEP, 0,
+                    NULL, 0, fpc_suspend_sleep_cb);
 }
 
-/* Resume устройства */
 static void
 fpc_dev_resume(FpDevice *device)
 {
   FpiDeviceFpcA921 *self = FPI_DEVICE_FPC_A921(device);
-  
+
   fpc_dbg(self, "Resuming device");
-  
-  /* Переинициализируем TLS при возобновлении */
-  self->tls_ready = FALSE;
-  
+  fpc_tls_cleanup(self);
   fpi_device_resume_complete(device, NULL);
 }
 
-/* Отмена текущей операции */
 static void
 fpc_dev_cancel(FpDevice *device)
 {
   FpiDeviceFpcA921 *self = FPI_DEVICE_FPC_A921(device);
   GCancellable *cancellable;
 
-  fpc_dbg(self, "Cancelling operation (state=%s)", 
+  fpc_dbg(self, "Cancel requested (state=%s)",
           fpc_state_to_string(self->state));
 
-  /* Если уже отменяется или нет активной операции */
-  if (self->cancelling || self->state == FPC_STATE_NONE)
-  {
-    fpc_dbg(self, "Already cancelling or no active operation");
+  if (self->state == FPC_STATE_NONE || self->state == FPC_STATE_ABORTING)
     return;
-  }
 
   self->cancelling = TRUE;
 
-  /* Отменяем все pending USB transfers через cancellable */
+  /*
+   * Отменяем GCancellable, если он еще не отменен. Активный USB-колбэк
+   * перехватит G_IO_ERROR_CANCELLED и вызовет fpc_abort_and_cancel().
+   */
   cancellable = fpi_device_get_cancellable(device);
-  if (cancellable)
-  {
+  if (cancellable && !g_cancellable_is_cancelled(cancellable))
     g_cancellable_cancel(cancellable);
-  }
-
-  /* Пытаемся отправить ABORT только если не в процессе TLS handshake */
-  if (self->state != FPC_STATE_TLS_DO_HANDSHAKE &&
-      self->state != FPC_STATE_TLS_SEND_CHUNKS &&
-      self->state != FPC_STATE_TLS_RECV_DATA)
-  {
-    /* Отправляем ABORT команду (может не сработать если transfer отменен) */
-    fpc_send_ctrl_cmd(self, CMD_ABORT, 0x0001, 0, NULL, 0, fpc_abort_cmd_cb);
-  }
-  else
-  {
-    /* В процессе TLS - просто очищаем состояние */
-    fpc_dbg(self, "Cancelling during TLS, cleaning up");
-    fpc_tls_cleanup(self);
-    self->tls_ready = FALSE;
-    self->cancelling = FALSE;
-    fpc_set_state(self, FPC_STATE_NONE);
-  }
 }
 
 /* ============== GObject Implementation ============== */
 
-/* Инициализация объекта */
 static void
 fpi_device_fpc_a921_init(FpiDeviceFpcA921 *self)
 {
-  self->state = FPC_STATE_NONE;
-  self->current_op = FPC_OP_NONE;
-  self->cancelling = FALSE;
-  memset(self->session_id, 0, sizeof(self->session_id));
-  self->ssl_ctx = NULL;
-  self->ssl = NULL;
-  self->rbio = NULL;
-  self->wbio = NULL;
-  self->tls_ready = FALSE;
-  self->handshake_iterations = 0;
-  self->tls_send_buf = NULL;
-  self->tls_send_len = 0;
-  self->tls_send_offset = 0;
-  self->image_buffer = NULL;
-  self->image_buffer_len = 0;
-  self->image_buffer_alloc = 0;
-  self->image_packet_count = 0;
-  memset(self->version, 0, sizeof(self->version));
-  memset(self->model, 0, sizeof(self->model));
-  self->enroll_samples = NULL;
-  self->enroll_stage = 0;
+  self->score_threshold = FPC_DEFAULT_MATCH_THRESHOLD;
 }
 
-/* Финализация объекта (очистка перед удалением) */
 static void
 fpi_device_fpc_a921_finalize(GObject *object)
 {
   FpiDeviceFpcA921 *self = FPI_DEVICE_FPC_A921(object);
 
   fpc_tls_cleanup(self);
-
-  g_clear_pointer(&self->image_buffer, g_free);
   g_clear_pointer(&self->tls_send_buf, g_free);
+  OPENSSL_cleanse(self->psk, sizeof(self->psk));
 
   if (self->enroll_samples)
   {
@@ -1936,13 +2131,11 @@ fpi_device_fpc_a921_finalize(GObject *object)
   G_OBJECT_CLASS(fpi_device_fpc_a921_parent_class)->finalize(object);
 }
 
-/* Таблица совместимых USB устройств */
 static const FpIdEntry fpc_id_table[] = {
-  { .vid = FPC_VID, .pid = FPC_PID },
-  { .vid = 0, .pid = 0 },
+  { .vid = FPC_VID, .pid = FPC_PID, .driver_data = 10 },
+  { .vid = 0,       .pid = 0,       .driver_data = 0 },
 };
 
-/* Инициализация класса */
 static void
 fpi_device_fpc_a921_class_init(FpiDeviceFpcA921Class *klass)
 {
@@ -1951,27 +2144,25 @@ fpi_device_fpc_a921_class_init(FpiDeviceFpcA921Class *klass)
 
   object_class->finalize = fpi_device_fpc_a921_finalize;
 
-  dev_class->id = "fpc_a921";
-  dev_class->full_name = "FPC Fingerprint Scanner A921";
-  dev_class->type = FP_DEVICE_TYPE_USB;
-  dev_class->id_table = fpc_id_table;
-  dev_class->scan_type = FP_SCAN_TYPE_PRESS;
+  dev_class->id               = "fpc_a921";
+  dev_class->full_name        = "FPC Fingerprint Scanner A921 (FPC1260)";
+  dev_class->type             = FP_DEVICE_TYPE_USB;
+  dev_class->id_table         = fpc_id_table;
+  dev_class->scan_type        = FP_SCAN_TYPE_PRESS;
   dev_class->nr_enroll_stages = ENROLL_STAGES;
   dev_class->temp_hot_seconds = -1;
 
-  /* Поддерживаемые функции */
   dev_class->features = FP_DEVICE_FEATURE_CAPTURE |
-    FP_DEVICE_FEATURE_IDENTIFY |
-    FP_DEVICE_FEATURE_VERIFY;
+                        FP_DEVICE_FEATURE_IDENTIFY |
+                        FP_DEVICE_FEATURE_VERIFY;
 
-  /* Привязка реализаций к виртуальным методам */
-  dev_class->open = fpc_dev_open;
-  dev_class->close = fpc_dev_close;
-  dev_class->enroll = fpc_dev_enroll;
-  dev_class->verify = fpc_dev_verify;
+  dev_class->open     = fpc_dev_open;
+  dev_class->close    = fpc_dev_close;
+  dev_class->enroll   = fpc_dev_enroll;
+  dev_class->verify   = fpc_dev_verify;
   dev_class->identify = fpc_dev_identify;
-  dev_class->capture = fpc_dev_capture;
-  dev_class->cancel = fpc_dev_cancel;
-  dev_class->suspend = fpc_dev_suspend;
-  dev_class->resume = fpc_dev_resume;
+  dev_class->capture  = fpc_dev_capture;
+  dev_class->cancel   = fpc_dev_cancel;
+  dev_class->suspend  = fpc_dev_suspend;
+  dev_class->resume   = fpc_dev_resume;
 }
